@@ -106,7 +106,7 @@ workflows:
           git remote set-url origin "https://x-access-token:${CM_GH_TOKEN}@github.com/q8790/photon_camera_ios.git"
           git checkout --orphan ipa-branch
           git rm -rf . >/dev/null 2>&1 || true
-          cp PhotonCamera.ipa .
+          test -s PhotonCamera.ipa
           git add -f PhotonCamera.ipa
           git commit -m "Publish PhotonCamera.ipa (TrollStore unsigned)" || true
           git push -f origin ipa-branch
