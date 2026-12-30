@@ -93,5 +93,22 @@ workflows:
           cp -R "$APP_PATH" Payload/
           zip -qry PhotonCamera.ipa Payload
           cp PhotonCamera.ipa "$CM_BUILD_DIR/PhotonCamera.ipa"
+      - name: Publish IPA to GitHub ipa-branch
+        script: |
+          set -ex
+          if [ -z "$CM_GH_TOKEN" ]; then
+            echo "CM_GH_TOKEN not set, skip publishing"
+            exit 0
+          fi
+          cd "$CM_BUILD_DIR"
+          git config user.name "Codemagic"
+          git config user.email "codemagic@users.noreply.github.com"
+          git remote set-url origin "https://x-access-token:${CM_GH_TOKEN}@github.com/q8790/photon_camera_ios.git"
+          git checkout --orphan ipa-branch
+          git rm -rf . >/dev/null 2>&1 || true
+          cp PhotonCamera.ipa .
+          git add -f PhotonCamera.ipa
+          git commit -m "Publish PhotonCamera.ipa (TrollStore unsigned)" || true
+          git push -f origin ipa-branch
     artifacts:
       - PhotonCamera.ipa
