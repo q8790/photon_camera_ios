@@ -1,0 +1,53 @@
+name: Build CUN IPA (TrollStore)
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-14
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Generate iOS scaffold
+        run: |
+          flutter create scaffold_tmp --platforms=ios --org com.cununion --project-name photon_camera_ios
+          cp -R scaffold_tmp/ios ./ios
+          rm -rf scaffold_tmp
+
+      - name: Apply iOS config patch
+        run: bash ios_patch.sh
+
+      - name: Pub get
+        run: flutter pub get
+
+      - name: Pod install
+        run: |
+          cd ios
+          pod install
+
+      - name: Build unsigned release (arm64 AOT)
+        run: flutter build ios --release --no-codesign
+
+      - name: Assemble IPA
+        run: |
+          cd build/ios/Release-iphoneos
+          rm -rf Payload
+          mkdir Payload
+          cp -R Runner.app Payload/
+          zip -qry PhotonCamera.ipa Payload
+          cp PhotonCamera.ipa "$GITHUB_WORKSPACE/PhotonCamera.ipa"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotonCamera-TrollStore-IPA
+          path: PhotonCamera.ipa
