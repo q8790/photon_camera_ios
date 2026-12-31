@@ -46,6 +46,21 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private var compositionEnabled = false
     private var lastAnalysisTime: CFAbsoluteTime = 0
 
+    /// 联网识别返回的主体（Dart 侧定期请求云端视觉模型后写入；超时自动失效回退本地算法）
+    private struct OnlineSubject {
+        var cx: Float
+        var cy: Float
+        var bw: Float
+        var bh: Float
+        var label: String
+        var tip: String
+        var ts: CFAbsoluteTime
+    }
+    private let onlineLock = NSLock()
+    private var onlineSubject: OnlineSubject?
+    /// 联网结果有效期（秒）：超过即视为过期，自动用本地算法兜底
+    private static let onlineFreshSeconds: CFAbsoluteTime = 6.0
+
     // Metal 资源全部可空：初始化失败不崩溃，只在 start 时向 Dart 报错
     private let metalDevice: MTLDevice?
     private let commandQueue: MTLCommandQueue?
@@ -209,7 +224,43 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             uniformLock.lock()
             compositionEnabled = enabled
             uniformLock.unlock()
+            if !enabled {
+                onlineLock.lock()
+                onlineSubject = nil
+                onlineLock.unlock()
+            }
             videoQueue.async { [weak self] in self?.lastAnalysisTime = 0 }
+            result(nil)
+        case "setOnlineSubject":
+            // 联网视觉模型返回的主体框（归一化显示坐标，原点左上）
+            let x = (args["x"] as? NSNumber)?.floatValue ?? -1
+            let y = (args["y"] as? NSNumber)?.floatValue ?? -1
+            let w = (args["w"] as? NSNumber)?.floatValue ?? 0
+            let h = (args["h"] as? NSNumber)?.floatValue ?? 0
+            guard x >= 0, y >= 0, w >= 0.02, h >= 0.02, w <= 1.5, h <= 1.5 else { result(false); return }
+            let sub = OnlineSubject(
+                cx: min(max(x + w / 2, 0), 1),
+                cy: min(max(y + h / 2, 0), 1),
+                bw: w, bh: h,
+                label: args["label"] as? String ?? "",
+                tip: args["tip"] as? String ?? "",
+                ts: CFAbsoluteTimeGetCurrent())
+            onlineLock.lock()
+            onlineSubject = sub
+            onlineLock.unlock()
+            result(true)
+        case "clearOnlineSubject":
+            onlineLock.lock()
+            onlineSubject = nil
+            onlineLock.unlock()
+            result(nil)
+        case "grabAnalysisFrame":
+            grabAnalysisFrame(result: result)
+        case "loadAiConfig":
+            result(UserDefaults.standard.string(forKey: "photon.ai.config") ?? "")
+        case "saveAiConfig":
+            let json = args["json"] as? String ?? ""
+            UserDefaults.standard.set(json, forKey: "photon.ai.config")
             result(nil)
         case "capture":
             let mode = args["mode"] as? String ?? "photo"
@@ -620,6 +671,23 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     }
 
     private func analyzeComposition(_ buf: CVPixelBuffer) {
+        // 0) 联网识别结果有效期内直接采用（坐标已是预览显示坐标，无需镜像换算）
+        let now = CFAbsoluteTimeGetCurrent()
+        onlineLock.lock()
+        let online = onlineSubject
+        onlineLock.unlock()
+        if let o = online, now - o.ts < PhotonNativeEngine.onlineFreshSeconds,
+           o.bw >= 0.02, o.bh >= 0.02 {
+            let cu = min(max(o.cx, 0), 1)
+            let cv = min(max(o.cy, 0), 1)
+            let cw = min(max(o.bw, 0.02), 1)
+            let ch = min(max(o.bh, 0.02), 1)
+            finishComposition(u: cu, v: cv, bw: cw, bh: ch,
+                              source: "online", label: o.label, tip: o.tip)
+            return
+        }
+
+        // 1) 本地兜底：64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         let baseOpt = CVPixelBufferGetBaseAddress(buf)
         let w = CVPixelBufferGetWidth(buf)
@@ -631,7 +699,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
         let ptr = base.assumingMemoryBound(to: UInt8.self)
 
-        // 1) 64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
+        // 2) 64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
         let gw = 64
         let gh = 64
         var luma = [Float](repeating: 0, count: gw * gh)
@@ -692,7 +760,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         let meanSal = sumSal / Float(gw * gh)
         // 画面过于平淡 / 纯色 / 全黑：没有可识别主体
         guard maxSal > 2.0 && meanSal > 0.35 else {
-            sendComposition(["ok": false])
+            sendComposition(["ok": false, "source": "local"])
             return
         }
 
@@ -722,7 +790,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             }
         }
         guard wsum > 0, hit >= 3 else {
-            sendComposition(["ok": false])
+            sendComposition(["ok": false, "source": "local"])
             return
         }
 
@@ -738,9 +806,15 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         let v1 = Float(maxY + 1) / Float(gh)
         let bw = max(0.02, u1 - u0)
         let bh = max(0.02, v1 - v0)
+        finishComposition(u: u, v: v, bw: bw, bh: bh, source: "local", label: "", tip: "")
+    }
+
+    /// 统一构图评分 / 引导 / 自动缩放建议：联网识别与本地算法共用
+    private func finishComposition(u: Float, v: Float, bw: Float, bh: Float,
+                                   source: String, label: String, tip: String) {
         let area = max(0.001, min(0.98, bw * bh))
 
-        // 5) 构图目标：靠近中心时采用居中构图，否则取最近的三分交点
+        // 构图目标：靠近中心时采用居中构图，否则取最近的三分交点
         let distCenter = hypotf(u - 0.5, v - 0.5)
         var tx: Float = 0.5
         var ty: Float = 0.5
@@ -760,14 +834,14 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             }
         }
 
-        // 6) 评分：位置 62% + 大小 38%
+        // 评分：位置 62% + 大小 38%
         let distTarget = hypotf(u - tx, v - ty)
         let posScore = max(0.0, min(1.0, 1.0 - distTarget / 0.30))
         let idealArea: Float = 0.16
         let sizeScore = max(0.0, min(1.0, 1.0 - abs(logf(area / idealArea)) / 1.8))
         let score = Int((0.62 * posScore + 0.38 * sizeScore) * 100.0 + 0.5)
 
-        // 7) 自动缩放建议（面积与变焦平方成正比）
+        // 自动缩放建议（面积与变焦平方成正比）
         let zoomCur = Float(currentDevice?.videoZoomFactor ?? 1.0)
         var suggest = zoomCur
         if area < 0.10 {
@@ -778,16 +852,19 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             suggest = max(1.0, min(PhotonNativeEngine.zoomCap, zoomCur * want))
         }
 
-        // 8) 手机移动方向：主体需向 (tx-u, ty-v) 移动，手机反向移动即可让主体回到三分点
+        // 手机移动方向：主体需向 (tx-u, ty-v) 移动，手机反向移动即可让主体回到三分点
         let moveX = u - tx
         let moveY = v - ty
         let ready = score >= 86 && abs(suggest - zoomCur) < 0.15 && area >= 0.06
 
         sendComposition([
             "ok": true,
+            "source": source,
+            "label": label,
+            "tip": tip,
             "cx": Double(u), "cy": Double(v),
             "tx": Double(tx), "ty": Double(ty),
-            "bx": Double(u0), "by": Double(v0),
+            "bx": Double(u - bw / 2), "by": Double(v - bh / 2),
             "bw": Double(bw), "bh": Double(bh),
             "area": Double(area),
             "score": score,
@@ -796,6 +873,48 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             "moveX": Double(moveX), "moveY": Double(moveY),
             "ready": ready,
         ])
+    }
+
+    /// 抽取当前预览画面（着色器处理后、竖屏、已镜像）为 512px JPEG，供 Dart 侧上传云端识别
+    private func grabAnalysisFrame(result: @escaping FlutterResult) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let payload = self?.encodeAnalysisFrame()
+            DispatchQueue.main.async {
+                if let data = payload {
+                    result(FlutterStandardTypedData(bytes: data))
+                } else {
+                    result(nil)
+                }
+            }
+        }
+    }
+
+    /// 后台线程完成：取最新预览帧 → 缩到 512px → JPEG
+    private func encodeAnalysisFrame() -> Data? {
+        bufferLock.lock()
+        let buf = latestBuffer
+        bufferLock.unlock()
+        guard let pb = buf else { return nil }
+
+        let ci = CIImage(cvPixelBuffer: pb)
+        let ew = ci.extent.width
+        let eh = ci.extent.height
+        guard ew >= 8, eh >= 8 else { return nil }
+        let maxSide: CGFloat = 512
+        let scale = min(1.0, maxSide / max(ew, eh))
+        let tw = max(1, Int((ew * scale).rounded()))
+        let th = max(1, Int((eh * scale).rounded()))
+
+        guard let full = ciContext.createCGImage(ci, from: ci.extent) else { return nil }
+        guard let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8,
+                                  bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            return nil
+        }
+        ctx.interpolationQuality = .medium
+        ctx.draw(full, in: CGRect(x: 0, y: 0, width: tw, height: th))
+        guard let small = ctx.makeImage() else { return nil }
+        return UIImage(cgImage: small).jpegData(compressionQuality: 0.6)
     }
 
     private func ensurePool(width: Int, height: Int) {
