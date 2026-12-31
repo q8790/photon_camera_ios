@@ -448,9 +448,12 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = .shaderRead
-        return bytes.withUnsafeBytes { raw in
-            metalDevice.makeTexture(descriptor: desc, bytes: raw.baseAddress!, bytesPerRow: w * 4)
+        guard let tex = metalDevice.makeTexture(descriptor: desc) else { return nil }
+        bytes.withUnsafeBytes { raw in
+            tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
+                        withBytes: raw.baseAddress!, bytesPerRow: w * 4)
         }
+        return tex
     }
 
     private func pickLutFile(result: @escaping FlutterResult) {
