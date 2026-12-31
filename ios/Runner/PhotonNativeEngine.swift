@@ -5,6 +5,7 @@ import Metal
 import Photos
 import UIKit
 import UniformTypeIdentifiers
+import Vision
 
 /// 13 项 Color Recipes + LUT 参数，与 Dart 侧逐字段对应（20 个 Float = 80 字节）
 struct PhotonUniforms {
@@ -60,6 +61,38 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private var onlineSubject: OnlineSubject?
     /// 联网结果有效期（秒）：超过即视为过期，自动用本地算法兜底
     private static let onlineFreshSeconds: CFAbsoluteTime = 6.0
+
+    // MARK: - 本地主体跟踪状态（仅 videoQueue 访问）
+
+    private enum SubjectKind: String {
+        case face, person, object
+    }
+
+    private struct TrackedBox {
+        var cx: Float
+        var cy: Float
+        var bw: Float
+        var bh: Float
+        var kind: String
+        var label: String
+        var ts: CFAbsoluteTime
+    }
+
+    private struct VisionSubject {
+        var cx: Float
+        var cy: Float
+        var bw: Float
+        var bh: Float
+        var kind: SubjectKind
+        var label: String
+    }
+
+    private var trackedBox: TrackedBox?
+    private var candidateBox: TrackedBox?
+    private var onlineSmoothBox: TrackedBox?
+    private var anchorX: Float = 0.5
+    private var anchorY: Float = 0.5
+    private var hasAnchor = false
 
     // Metal 资源全部可空：初始化失败不崩溃，只在 start 时向 Dart 报错
     private let metalDevice: MTLDevice?
@@ -229,7 +262,10 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
                 onlineSubject = nil
                 onlineLock.unlock()
             }
-            videoQueue.async { [weak self] in self?.lastAnalysisTime = 0 }
+            videoQueue.async { [weak self] in
+                self?.lastAnalysisTime = 0
+                self?.resetTracking()
+            }
             result(nil)
         case "setOnlineSubject":
             // 联网视觉模型返回的主体框（归一化显示坐标，原点左上）
@@ -389,6 +425,10 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private func switchCamera(result: @escaping FlutterResult) {
         isFront = !isFront
         let ok = configureSession()
+        onlineLock.lock()
+        onlineSubject = nil
+        onlineLock.unlock()
+        videoQueue.async { [weak self] in self?.resetTracking() }
         result(["front": isFront, "ok": ok, "maxZoom": cappedMaxZoom])
     }
 
@@ -645,7 +685,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         latestBuffer = rendered
         bufferLock.unlock()
         textures.textureFrameAvailable(textureId)
-        maybeAnalyzeComposition(src)
+        maybeAnalyzeComposition(src: src, preview: rendered)
     }
 
     // MARK: - AI 构图分析（显著性主体检测 → 三分法评分 / 引导 / 自动缩放建议）
@@ -653,7 +693,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     // 视频帧经连接物理旋转为竖屏画面（1080x1920），分析直接在竖屏归一化坐标 (u, v) 上进行：
     // u: 0=左 1=右，v: 0=上 1=下，与屏幕/叠加层坐标一致。
 
-    private func maybeAnalyzeComposition(_ buf: CVPixelBuffer) {
+    private func maybeAnalyzeComposition(src: CVPixelBuffer, preview: CVPixelBuffer) {
         uniformLock.lock()
         let enabled = compositionEnabled
         uniformLock.unlock()
@@ -661,7 +701,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastAnalysisTime < 0.30 { return }
         lastAnalysisTime = now
-        analyzeComposition(buf)
+        analyzeComposition(src: src, preview: preview)
     }
 
     private func sendComposition(_ payload: [String: Any]) {
@@ -670,24 +710,48 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
     }
 
-    private func analyzeComposition(_ buf: CVPixelBuffer) {
-        // 0) 联网识别结果有效期内直接采用（坐标已是预览显示坐标，无需镜像换算）
+    private func analyzeComposition(src buf: CVPixelBuffer, preview: CVPixelBuffer?) {
+        // 0) 联网识别结果有效期内直接采用（带轻量平滑与跳变抑制，避免逐次结果乱跳）
         let now = CFAbsoluteTimeGetCurrent()
         onlineLock.lock()
         let online = onlineSubject
         onlineLock.unlock()
         if let o = online, now - o.ts < PhotonNativeEngine.onlineFreshSeconds,
            o.bw >= 0.02, o.bh >= 0.02 {
-            let cu = min(max(o.cx, 0), 1)
-            let cv = min(max(o.cy, 0), 1)
-            let cw = min(max(o.bw, 0.02), 1)
-            let ch = min(max(o.bh, 0.02), 1)
+            var cu = min(max(o.cx, 0), 1)
+            var cv = min(max(o.cy, 0), 1)
+            var cw = min(max(o.bw, 0.02), 1)
+            var ch = min(max(o.bh, 0.02), 1)
+            if let prev = onlineSmoothBox, now - prev.ts < 2.5 {
+                let jump = hypotf(prev.cx - cu, prev.cy - cv)
+                if jump < 0.40 {
+                    let a: Float = 0.55
+                    cu = prev.cx + (cu - prev.cx) * a
+                    cv = prev.cy + (cv - prev.cy) * a
+                    cw = prev.bw + (cw - prev.bw) * a
+                    ch = prev.bh + (ch - prev.bh) * a
+                }
+            }
+            onlineSmoothBox = TrackedBox(cx: cu, cy: cv, bw: cw, bh: ch,
+                                         kind: "online", label: o.label, ts: now)
             finishComposition(u: cu, v: cv, bw: cw, bh: ch,
-                              source: "online", label: o.label, tip: o.tip)
+                              source: "online", kind: "online", label: o.label, tip: o.tip)
+            return
+        }
+        onlineSmoothBox = nil
+
+        // 1) 本地优先：系统 Vision —— 人脸优先（人像），其次人体（人物），最后注意力显著性（物体）
+        if let pv = preview, let det = detectSubjectVision(preview: pv) {
+            let t = CFAbsoluteTimeGetCurrent()
+            let raw = TrackedBox(cx: det.cx, cy: det.cy, bw: det.bw, bh: det.bh,
+                                 kind: det.kind.rawValue, label: det.label, ts: t)
+            let st = stabilizeTracking(raw, now: t)
+            finishComposition(u: st.cx, v: st.cy, bw: st.bw, bh: st.bh,
+                              source: "local", kind: st.kind, label: st.label, tip: "")
             return
         }
 
-        // 1) 本地兜底：64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
+        // 2) 兜底：64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
         CVPixelBufferLockBaseAddress(buf, .readOnly)
         let baseOpt = CVPixelBufferGetBaseAddress(buf)
         let w = CVPixelBufferGetWidth(buf)
@@ -806,19 +870,199 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         let v1 = Float(maxY + 1) / Float(gh)
         let bw = max(0.02, u1 - u0)
         let bh = max(0.02, v1 - v0)
-        finishComposition(u: u, v: v, bw: bw, bh: bh, source: "local", label: "", tip: "")
+        let t2 = CFAbsoluteTimeGetCurrent()
+        let rawBox = TrackedBox(cx: u, cy: v, bw: bw, bh: bh, kind: "local", label: "", ts: t2)
+        let stBox = stabilizeTracking(rawBox, now: t2)
+        finishComposition(u: stBox.cx, v: stBox.cy, bw: stBox.bw, bh: stBox.bh,
+                          source: "local", kind: stBox.kind, label: stBox.label, tip: "")
+    }
+
+    // MARK: - Vision 本地主体识别（人像优先）
+
+    /// 人脸 → 人体 → 注意力显著性；坐标为预览显示坐标（原点左上，含前摄镜像）
+    private func detectSubjectVision(preview: CVPixelBuffer) -> VisionSubject? {
+        guard let cg = scaledCGImage(preview, maxSide: 512) else { return nil }
+
+        // 1) 人脸检测
+        let faceReq = VNDetectFaceRectanglesRequest()
+        try? VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([faceReq])
+        let faces: [VNFaceObservation] = (faceReq.results ?? []).filter {
+            $0.boundingBox.width > 0.02 && $0.boundingBox.height > 0.02
+        }
+        if let face = faces.max(by: {
+            $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
+        }) {
+            let fb = face.boundingBox
+            let faceArea = Float(fb.width * fb.height)
+            // 人脸较小时尝试找人体框，与脸框合并得到完整人像范围
+            if faceArea < 0.06 {
+                let humanReq = VNDetectHumanRectanglesRequest()
+                humanReq.upperBodyOnly = false
+                try? VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([humanReq])
+                let humans: [VNHumanObservation] = humanReq.results ?? []
+                var bestBody: CGRect?
+                var bestArea: CGFloat = 0
+                for h in humans {
+                    let hb = h.boundingBox
+                    if !hb.intersects(fb) { continue }
+                    let a = hb.width * hb.height
+                    if a > bestArea && a < 0.92 {
+                        bestArea = a
+                        bestBody = hb
+                    }
+                }
+                if let body = bestBody {
+                    let merged = body.union(fb)
+                    if let s = makeSubject(fromVision: merged, kind: .face, label: "人像") {
+                        return s
+                    }
+                }
+            }
+            // 用脸框估算人像取景范围（含头顶留白与肩部）
+            let w = min(0.62, max(0.08, Float(fb.width) * 2.3))
+            let h = min(0.80, max(0.10, Float(fb.height) * 3.3))
+            let cx = Float(fb.midX)
+            let faceTop = Float(1.0 - fb.maxY)
+            var top = faceTop - Float(fb.height) * 0.35
+            if top + h > 1.0 { top = max(0.0, 1.0 - h) }
+            if top < 0 { top = 0 }
+            var left = cx - w / 2
+            left = max(0, min(left, 1 - w))
+            return VisionSubject(cx: left + w / 2, cy: top + h / 2, bw: w, bh: h,
+                                 kind: .face, label: "人像")
+        }
+
+        // 2) 人体检测
+        let humanReq = VNDetectHumanRectanglesRequest()
+        humanReq.upperBodyOnly = false
+        try? VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([humanReq])
+        let humans: [VNHumanObservation] = (humanReq.results ?? []).filter {
+            let a = $0.boundingBox.width * $0.boundingBox.height
+            return a > 0.015 && a < 0.90
+        }
+        if let body = humans.max(by: {
+            $0.boundingBox.width * $0.boundingBox.height < $1.boundingBox.width * $1.boundingBox.height
+        }) {
+            if let s = makeSubject(fromVision: body.boundingBox, kind: .person, label: "人物") {
+                return s
+            }
+        }
+
+        // 3) 注意力显著性（物体）
+        let salReq = VNGenerateAttentionBasedSaliencyImageRequest()
+        try? VNImageRequestHandler(cgImage: cg, orientation: .up, options: [:]).perform([salReq])
+        if let obs = salReq.results?.first, let objects = obs.salientObjects {
+            var best: VNRectangleObservation?
+            var bestScore: Float = 0
+            for o in objects {
+                let a = Float(o.boundingBox.width * o.boundingBox.height)
+                if a < 0.02 || a > 0.80 { continue }
+                if o.confidence > bestScore {
+                    bestScore = o.confidence
+                    best = o
+                }
+            }
+            if let b = best?.boundingBox, bestScore > 0.2 {
+                if let s = makeSubject(fromVision: b, kind: .object, label: "主体") {
+                    return s
+                }
+            }
+        }
+        return nil
+    }
+
+    /// Vision 归一化框（原点左下）→ 预览显示坐标（原点左上，主体中心 + 宽高）
+    private func makeSubject(fromVision rect: CGRect, kind: SubjectKind, label: String) -> VisionSubject? {
+        let x = Float(rect.minX)
+        let top = Float(1.0 - rect.maxY)
+        let w = Float(rect.width)
+        let h = Float(rect.height)
+        guard w > 0.03, h > 0.03 else { return nil }
+        var bw = min(0.98, max(0.04, w))
+        var bh = min(0.98, max(0.04, h))
+        var bx = min(max(0.0, x), max(0.0, 1.0 - bw))
+        var by = min(max(0.0, top), max(0.0, 1.0 - bh))
+        if bx + bw > 1.0 { bw = 1.0 - bx }
+        if by + bh > 1.0 { bh = 1.0 - by }
+        guard bw > 0.03, bh > 0.03 else { return nil }
+        return VisionSubject(cx: bx + bw / 2, cy: by + bh / 2, bw: bw, bh: bh,
+                             kind: kind, label: label)
+    }
+
+    // MARK: - 主体跟踪防抖
+
+    private func boxIoU(_ a: TrackedBox, _ b: TrackedBox) -> Float {
+        let ax0 = a.cx - a.bw / 2, ax1 = a.cx + a.bw / 2
+        let ay0 = a.cy - a.bh / 2, ay1 = a.cy + a.bh / 2
+        let bx0 = b.cx - b.bw / 2, bx1 = b.cx + b.bw / 2
+        let by0 = b.cy - b.bh / 2, by1 = b.cy + b.bh / 2
+        let ix = max(0, min(ax1, bx1) - max(ax0, bx0))
+        let iy = max(0, min(ay1, by1) - max(ay0, by0))
+        let inter = ix * iy
+        let uni = a.bw * a.bh + b.bw * b.bh - inter
+        return uni > 0.0001 ? inter / uni : 0
+    }
+
+    /// 同主体 EMA 平滑跟随；换主体需连续两次一致才切换；旧主体短暂保持，避免框来回跳
+    private func stabilizeTracking(_ raw: TrackedBox, now: CFAbsoluteTime) -> TrackedBox {
+        guard let old = trackedBox, now - old.ts < 1.6 else {
+            trackedBox = raw
+            candidateBox = nil
+            return raw
+        }
+        let dist = hypotf(old.cx - raw.cx, old.cy - raw.cy)
+        let iou = boxIoU(old, raw)
+        if old.kind == raw.kind && (iou > 0.15 || dist < 0.10) {
+            let a: Float = 0.45
+            let merged = TrackedBox(cx: old.cx + (raw.cx - old.cx) * a,
+                                    cy: old.cy + (raw.cy - old.cy) * a,
+                                    bw: old.bw + (raw.bw - old.bw) * a,
+                                    bh: old.bh + (raw.bh - old.bh) * a,
+                                    kind: raw.kind, label: raw.label, ts: now)
+            trackedBox = merged
+            candidateBox = nil
+            return merged
+        }
+        if let cand = candidateBox, now - cand.ts < 1.0, cand.kind == raw.kind,
+           hypotf(cand.cx - raw.cx, cand.cy - raw.cy) < 0.12 || boxIoU(cand, raw) > 0.3 {
+            trackedBox = raw
+            candidateBox = nil
+            return raw
+        }
+        candidateBox = raw
+        if now - old.ts < 1.2 {
+            return old
+        }
+        trackedBox = raw
+        candidateBox = nil
+        return raw
+    }
+
+    private func resetTracking() {
+        trackedBox = nil
+        candidateBox = nil
+        onlineSmoothBox = nil
+        hasAnchor = false
+        anchorX = 0.5
+        anchorY = 0.5
     }
 
     /// 统一构图评分 / 引导 / 自动缩放建议：联网识别与本地算法共用
     private func finishComposition(u: Float, v: Float, bw: Float, bh: Float,
-                                   source: String, label: String, tip: String) {
+                                   source: String, kind: String, label: String, tip: String) {
         let area = max(0.001, min(0.98, bw * bh))
 
-        // 构图目标：靠近中心时采用居中构图，否则取最近的三分交点
-        let distCenter = hypotf(u - 0.5, v - 0.5)
+        // 构图目标锚点（带滞回）：已锁定目标在 0.20 范围内就保持不变，避免中心/三分点来回跳
         var tx: Float = 0.5
         var ty: Float = 0.5
-        if distCenter > 0.11 {
+        let distCenter = hypotf(u - 0.5, v - 0.5)
+        if hasAnchor && hypotf(u - anchorX, v - anchorY) < 0.20 {
+            tx = anchorX
+            ty = anchorY
+        } else if distCenter <= 0.14 {
+            tx = 0.5
+            ty = 0.5
+        } else {
             let anchors: [(Float, Float)] = [
                 (1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 1.0 / 3.0),
                 (1.0 / 3.0, 2.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0),
@@ -833,22 +1077,25 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
                 }
             }
         }
+        anchorX = tx
+        anchorY = ty
+        hasAnchor = true
 
-        // 评分：位置 62% + 大小 38%
+        // 评分：位置 62% + 大小 38%（人像理想占比略大）
         let distTarget = hypotf(u - tx, v - ty)
         let posScore = max(0.0, min(1.0, 1.0 - distTarget / 0.30))
-        let idealArea: Float = 0.16
+        let idealArea: Float = kind == "face" ? 0.20 : (kind == "person" ? 0.16 : 0.15)
         let sizeScore = max(0.0, min(1.0, 1.0 - abs(logf(area / idealArea)) / 1.8))
         let score = Int((0.62 * posScore + 0.38 * sizeScore) * 100.0 + 0.5)
 
-        // 自动缩放建议（面积与变焦平方成正比）
+        // 自动缩放建议（面积与变焦平方成正比，带死区避免微小抖动触发缩放）
         let zoomCur = Float(currentDevice?.videoZoomFactor ?? 1.0)
         var suggest = zoomCur
-        if area < 0.10 {
-            let want = sqrtf(0.15 / area)
+        if area < idealArea * 0.55 {
+            let want = sqrtf(idealArea / area)
             suggest = min(PhotonNativeEngine.zoomCap, max(1.0, zoomCur * want))
-        } else if area > 0.40 {
-            let want = sqrtf(0.28 / area)
+        } else if area > idealArea * 2.4 {
+            let want = sqrtf(idealArea * 1.5 / area)
             suggest = max(1.0, min(PhotonNativeEngine.zoomCap, zoomCur * want))
         }
 
@@ -860,6 +1107,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         sendComposition([
             "ok": true,
             "source": source,
+            "kind": kind,
             "label": label,
             "tip": tip,
             "cx": Double(u), "cy": Double(v),
@@ -894,17 +1142,19 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         bufferLock.lock()
         let buf = latestBuffer
         bufferLock.unlock()
-        guard let pb = buf else { return nil }
+        guard let pb = buf, let small = scaledCGImage(pb, maxSide: 512) else { return nil }
+        return UIImage(cgImage: small).jpegData(compressionQuality: 0.6)
+    }
 
+    /// 将预览帧等比例缩小为长边不超过 maxSide 的 CGImage（Vision 识别 / 上传共用）
+    private func scaledCGImage(_ pb: CVPixelBuffer, maxSide: CGFloat) -> CGImage? {
         let ci = CIImage(cvPixelBuffer: pb)
         let ew = ci.extent.width
         let eh = ci.extent.height
         guard ew >= 8, eh >= 8 else { return nil }
-        let maxSide: CGFloat = 512
         let scale = min(1.0, maxSide / max(ew, eh))
         let tw = max(1, Int((ew * scale).rounded()))
         let th = max(1, Int((eh * scale).rounded()))
-
         guard let full = ciContext.createCGImage(ci, from: ci.extent) else { return nil }
         guard let ctx = CGContext(data: nil, width: tw, height: th, bitsPerComponent: 8,
                                   bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
@@ -913,8 +1163,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
         ctx.interpolationQuality = .medium
         ctx.draw(full, in: CGRect(x: 0, y: 0, width: tw, height: th))
-        guard let small = ctx.makeImage() else { return nil }
-        return UIImage(cgImage: small).jpegData(compressionQuality: 0.6)
+        return ctx.makeImage()
     }
 
     private func ensurePool(width: Int, height: Int) {
