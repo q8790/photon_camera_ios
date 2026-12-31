@@ -39,6 +39,13 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private let textures: FlutterTextureRegistry
     private var textureId: Int64 = -1
 
+    /// 变焦上限：与 Doka 风格一致，最大 2.5x（不随设备最大数码变焦放开）
+    static let zoomCap: Float = 2.5
+
+    /// 构图分析开关（uniformLock 保护）与节流时间戳（仅 videoQueue 访问）
+    private var compositionEnabled = false
+    private var lastAnalysisTime: CFAbsoluteTime = 0
+
     // Metal 资源全部可空：初始化失败不崩溃，只在 start 时向 Dart 报错
     private let metalDevice: MTLDevice?
     private let commandQueue: MTLCommandQueue?
@@ -197,6 +204,13 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             uniforms.mirror = mirror
             uniformLock.unlock()
             result(nil)
+        case "setComposition":
+            let enabled = args["enabled"] as? Bool ?? false
+            uniformLock.lock()
+            compositionEnabled = enabled
+            uniformLock.unlock()
+            videoQueue.async { [weak self] in self?.lastAnalysisTime = 0 }
+            result(nil)
         case "capture":
             let mode = args["mode"] as? String ?? "photo"
             capture(mode: mode, result: result)
@@ -213,8 +227,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             return
         }
         if running {
-            result(["textureId": textureId,
-                    "maxZoom": Double(currentDevice?.maxAvailableVideoZoomFactor ?? 2.0)])
+            result(["textureId": textureId, "maxZoom": cappedMaxZoom])
             return
         }
         requestPermissions {
@@ -227,8 +240,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
                 }
                 self.session.startRunning()
                 self.running = true
-                result(["textureId": self.textureId,
-                        "maxZoom": Double(self.currentDevice?.maxAvailableVideoZoomFactor ?? 2.0)])
+                result(["textureId": self.textureId, "maxZoom": self.cappedMaxZoom])
             }
         }
     }
@@ -318,17 +330,22 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         return videoOutput != nil
     }
 
+    private var cappedMaxZoom: Double {
+        let m = currentDevice?.maxAvailableVideoZoomFactor ?? 2.0
+        return Double(min(Float(m), PhotonNativeEngine.zoomCap))
+    }
+
     private func switchCamera(result: @escaping FlutterResult) {
         isFront = !isFront
         let ok = configureSession()
-        result(["front": isFront, "ok": ok])
+        result(["front": isFront, "ok": ok, "maxZoom": cappedMaxZoom])
     }
 
     private func setZoom(_ level: Float) {
         guard let d = currentDevice else { return }
         do {
             try d.lockForConfiguration()
-            let maxZoom = Float(d.maxAvailableVideoZoomFactor)
+            let maxZoom = min(Float(d.maxAvailableVideoZoomFactor), PhotonNativeEngine.zoomCap)
             d.videoZoomFactor = CGFloat(max(1.0, min(level, maxZoom)))
             d.unlockForConfiguration()
         } catch {}
@@ -577,6 +594,208 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         latestBuffer = rendered
         bufferLock.unlock()
         textures.textureFrameAvailable(textureId)
+        maybeAnalyzeComposition(src)
+    }
+
+    // MARK: - AI 构图分析（显著性主体检测 → 三分法评分 / 引导 / 自动缩放建议）
+    //
+    // 视频帧经连接物理旋转为竖屏画面（1080x1920），分析直接在竖屏归一化坐标 (u, v) 上进行：
+    // u: 0=左 1=右，v: 0=上 1=下，与屏幕/叠加层坐标一致。
+
+    private func maybeAnalyzeComposition(_ buf: CVPixelBuffer) {
+        uniformLock.lock()
+        let enabled = compositionEnabled
+        uniformLock.unlock()
+        if !enabled { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastAnalysisTime < 0.30 { return }
+        lastAnalysisTime = now
+        analyzeComposition(buf)
+    }
+
+    private func sendComposition(_ payload: [String: Any]) {
+        DispatchQueue.main.async { [weak self] in
+            self?.channel.invokeMethod("onComposition", arguments: payload)
+        }
+    }
+
+    private func analyzeComposition(_ buf: CVPixelBuffer) {
+        CVPixelBufferLockBaseAddress(buf, .readOnly)
+        let baseOpt = CVPixelBufferGetBaseAddress(buf)
+        let w = CVPixelBufferGetWidth(buf)
+        let h = CVPixelBufferGetHeight(buf)
+        let bpr = CVPixelBufferGetBytesPerRow(buf)
+        guard let base = baseOpt, w >= 32, h >= 32 else {
+            CVPixelBufferUnlockBaseAddress(buf, .readOnly)
+            return
+        }
+        let ptr = base.assumingMemoryBound(to: UInt8.self)
+
+        // 1) 64x64 网格平均亮度（每格稀疏采样，约 2ms 内完成）
+        let gw = 64
+        let gh = 64
+        var luma = [Float](repeating: 0, count: gw * gh)
+        for gy in 0..<gh {
+            let y0 = gy * h / gh
+            let y1 = max(y0 + 1, min(h, (gy + 1) * h / gh))
+            let stepY = max(1, (y1 - y0) / 4)
+            for gx in 0..<gw {
+                let x0 = gx * w / gw
+                let x1 = max(x0 + 1, min(w, (gx + 1) * w / gw))
+                let stepX = max(1, (x1 - x0) / 4)
+                var sum: Float = 0
+                var cnt: Float = 0
+                var yy = y0
+                while yy < y1 {
+                    let row = yy * bpr
+                    var xx = x0
+                    while xx < x1 {
+                        let o = row + xx * 4
+                        let b = Float(ptr[o])
+                        let g = Float(ptr[o + 1])
+                        let r = Float(ptr[o + 2])
+                        sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        cnt += 1
+                        xx += stepX
+                    }
+                    yy += stepY
+                }
+                luma[gy * gw + gx] = cnt > 0 ? sum / cnt : 0
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buf, .readOnly)
+
+        // 2) 显著性：亮度梯度 + 中心先验（主体通常靠近画面中部）
+        var sal = [Float](repeating: 0, count: gw * gh)
+        var maxSal: Float = 0
+        var sumSal: Float = 0
+        for gy in 0..<gh {
+            for gx in 0..<gw {
+                let i = gy * gw + gx
+                let c = luma[i]
+                var diff: Float = 0
+                var n: Float = 0
+                if gx > 0 { diff += abs(c - luma[i - 1]); n += 1 }
+                if gx < gw - 1 { diff += abs(c - luma[i + 1]); n += 1 }
+                if gy > 0 { diff += abs(c - luma[i - gw]); n += 1 }
+                if gy < gh - 1 { diff += abs(c - luma[i + gw]); n += 1 }
+                let grad = n > 0 ? diff / n : 0
+                let nx = (Float(gx) + 0.5) / Float(gw) - 0.5
+                let ny = (Float(gy) + 0.5) / Float(gh) - 0.5
+                let centerW = expf(-(nx * nx + ny * ny) * 3.2)
+                let val = grad * (0.35 + 0.65 * centerW)
+                sal[i] = val
+                sumSal += val
+                if val > maxSal { maxSal = val }
+            }
+        }
+        let meanSal = sumSal / Float(gw * gh)
+        // 画面过于平淡 / 纯色 / 全黑：没有可识别主体
+        guard maxSal > 2.0 && meanSal > 0.35 else {
+            sendComposition(["ok": false])
+            return
+        }
+
+        // 3) 阈值化求主体：加权质心 + 包围盒
+        let threshold = max(meanSal * 1.5, maxSal * 0.28)
+        var wx: Float = 0
+        var wy: Float = 0
+        var wsum: Float = 0
+        var minX = gw - 1
+        var maxX = 0
+        var minY = gh - 1
+        var maxY = 0
+        var hit = 0
+        for gy in 0..<gh {
+            for gx in 0..<gw {
+                let val = sal[gy * gw + gx]
+                if val < threshold { continue }
+                let wgt = val - threshold * 0.5
+                wx += (Float(gx) + 0.5) * wgt
+                wy += (Float(gy) + 0.5) * wgt
+                wsum += wgt
+                if gx < minX { minX = gx }
+                if gx > maxX { maxX = gx }
+                if gy < minY { minY = gy }
+                if gy > maxY { maxY = gy }
+                hit += 1
+            }
+        }
+        guard wsum > 0, hit >= 3 else {
+            sendComposition(["ok": false])
+            return
+        }
+
+        // 4) 转成显示坐标（前摄画面在着色器里做了水平镜像，引导坐标同步翻转）
+        let flip = isFront
+        let cxRaw = wx / wsum / Float(gw)
+        let cyRaw = wy / wsum / Float(gh)
+        let u = flip ? 1.0 - cxRaw : cxRaw
+        let v = cyRaw
+        let u0 = flip ? 1.0 - Float(maxX + 1) / Float(gw) : Float(minX) / Float(gw)
+        let u1 = flip ? 1.0 - Float(minX) / Float(gw) : Float(maxX + 1) / Float(gw)
+        let v0 = Float(minY) / Float(gh)
+        let v1 = Float(maxY + 1) / Float(gh)
+        let bw = max(0.02, u1 - u0)
+        let bh = max(0.02, v1 - v0)
+        let area = max(0.001, min(0.98, bw * bh))
+
+        // 5) 构图目标：靠近中心时采用居中构图，否则取最近的三分交点
+        let distCenter = hypotf(u - 0.5, v - 0.5)
+        var tx: Float = 0.5
+        var ty: Float = 0.5
+        if distCenter > 0.11 {
+            let anchors: [(Float, Float)] = [
+                (1.0 / 3.0, 1.0 / 3.0), (2.0 / 3.0, 1.0 / 3.0),
+                (1.0 / 3.0, 2.0 / 3.0), (2.0 / 3.0, 2.0 / 3.0),
+            ]
+            var best: Float = 9.0
+            for a in anchors {
+                let d = hypotf(u - a.0, v - a.1)
+                if d < best {
+                    best = d
+                    tx = a.0
+                    ty = a.1
+                }
+            }
+        }
+
+        // 6) 评分：位置 62% + 大小 38%
+        let distTarget = hypotf(u - tx, v - ty)
+        let posScore = max(0.0, min(1.0, 1.0 - distTarget / 0.30))
+        let idealArea: Float = 0.16
+        let sizeScore = max(0.0, min(1.0, 1.0 - abs(logf(area / idealArea)) / 1.8))
+        let score = Int((0.62 * posScore + 0.38 * sizeScore) * 100.0 + 0.5)
+
+        // 7) 自动缩放建议（面积与变焦平方成正比）
+        let zoomCur = Float(currentDevice?.videoZoomFactor ?? 1.0)
+        var suggest = zoomCur
+        if area < 0.10 {
+            let want = sqrtf(0.15 / area)
+            suggest = min(PhotonNativeEngine.zoomCap, max(1.0, zoomCur * want))
+        } else if area > 0.40 {
+            let want = sqrtf(0.28 / area)
+            suggest = max(1.0, min(PhotonNativeEngine.zoomCap, zoomCur * want))
+        }
+
+        // 8) 手机移动方向：主体需向 (tx-u, ty-v) 移动，手机反向移动即可让主体回到三分点
+        let moveX = u - tx
+        let moveY = v - ty
+        let ready = score >= 86 && abs(suggest - zoomCur) < 0.15 && area >= 0.06
+
+        sendComposition([
+            "ok": true,
+            "cx": Double(u), "cy": Double(v),
+            "tx": Double(tx), "ty": Double(ty),
+            "bx": Double(u0), "by": Double(v0),
+            "bw": Double(bw), "bh": Double(bh),
+            "area": Double(area),
+            "score": score,
+            "zoom": Double(zoomCur),
+            "suggestZoom": Double(suggest),
+            "moveX": Double(moveX), "moveY": Double(moveY),
+            "ready": ready,
+        ])
     }
 
     private func ensurePool(width: Int, height: Int) {
