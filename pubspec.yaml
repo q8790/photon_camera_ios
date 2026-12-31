@@ -1,7 +1,7 @@
 name: photon_camera_ios
-description: PhotonCamera iOS 移植版 - 实时 LUT 与色彩配方相机（本地离线 / TrollStore）
+description: PhotonCamera iOS - 原生 AVFoundation + Metal GPU 实时 LUT 相机（离线 / TrollStore）
 publish_to: 'none'
-version: 1.0.0+1
+version: 2.0.0+2
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -9,14 +9,10 @@ environment:
 dependencies:
   flutter:
     sdk: flutter
-  camera: ^0.11.0
-  image: ^4.2.0
-  gal: ^2.3.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^4.0.0
 
 flutter:
   uses-material-design: true
