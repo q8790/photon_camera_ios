@@ -378,7 +378,14 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
 
   /// 定时器驱动：条件满足时抓一帧预览上传云端识别，结果写回原生侧
   Future<void> _onlineTick({bool manual = false}) async {
-    if (_onlineBusy) return;
+    if (_onlineBusy) {
+      if (!manual) return;
+      // 手动测试时若后台轮询正在请求，等它结束再发测试请求
+      for (var i = 0; i < 40 && _onlineBusy; i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (_onlineBusy) return;
+    }
     if (!_aiCompose && !manual) return;
     if (!manual) {
       if (!_onlineAi || !_onlineConfigured || !_appResumed || !_ready) return;
