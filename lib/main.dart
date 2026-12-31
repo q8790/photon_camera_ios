@@ -1016,22 +1016,27 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     final onlineActive = _onlineAi && ok && src == 'online';
 
     // 识别来源徽标：联网识别成功（青）/ 本地兜底（橙）/ 未开启联网（白）
+    final localTag = subjectLabel.isEmpty ? '本地识别' : '本地识别 · $subjectLabel';
     String badge;
     Color badgeColor;
     if (!_onlineAi) {
-      badge = '本地识别';
+      badge = localTag;
       badgeColor = Colors.white70;
     } else if (onlineActive) {
       badge = subjectLabel.isEmpty ? '联网识别' : '联网识别 · $subjectLabel';
       badgeColor = Colors.cyanAccent;
     } else if (!_onlineConfigured) {
-      badge = '本地兜底 · 未配置密钥';
+      badge = subjectLabel.isEmpty
+          ? '本地兜底 · 未配置密钥'
+          : '本地兜底 · $subjectLabel';
       badgeColor = Colors.orangeAccent;
     } else if (_onlineErr.isNotEmpty) {
-      badge = '本地兜底 · 联网失败';
+      badge = subjectLabel.isEmpty ? '本地兜底 · 联网失败' : '本地兜底 · $subjectLabel';
       badgeColor = Colors.orangeAccent;
     } else {
-      badge = comp == null ? '联网识别中…' : '本地兜底 · 等待联网结果';
+      badge = comp == null
+          ? '联网识别中…'
+          : (subjectLabel.isEmpty ? '本地兜底 · 等待联网结果' : '本地兜底 · $subjectLabel');
       badgeColor = Colors.orangeAccent;
     }
 
