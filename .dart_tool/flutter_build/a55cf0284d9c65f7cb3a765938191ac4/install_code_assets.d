@@ -1,0 +1,1 @@
+ C:\\Users\\1\\WorkBuddy\\2026-12-28-23-42-31\\photon_camera_ios\\.dart_tool\\flutter_build\\a55cf0284d9c65f7cb3a765938191ac4\\native_assets.json: 
