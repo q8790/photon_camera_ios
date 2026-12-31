@@ -1,4 +1,6 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
@@ -15,6 +17,27 @@ const double kZoomCap = 2.5;
 
 /// 构图到位时的强调色
 const Color kReadyColor = Color(0xFF7CFFB2);
+
+/// 联网视觉识别的接口预设（均为 OpenAI 兼容的 chat/completions 接口）
+class _AiPreset {
+  final String name;
+  final String base;
+  final String model;
+  const _AiPreset(this.name, this.base, this.model);
+}
+
+const List<_AiPreset> _kAiPresets = [
+  _AiPreset('通义千问', 'https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-vl-plus'),
+  _AiPreset('智谱 GLM', 'https://open.bigmodel.cn/api/paas/v4', 'glm-4v-flash'),
+  _AiPreset('OpenAI', 'https://api.openai.com/v1', 'gpt-4o-mini'),
+  _AiPreset('Gemini', 'https://generativelanguage.googleapis.com/v1beta/openai', 'gemini-2.0-flash'),
+  _AiPreset('豆包方舟', 'https://ark.cn-beijing.volces.com/api/v3', ''),
+];
+
+/// 让云端视觉模型只返回主体框与一句建议，构图几何/评分仍由本地统一计算
+const String _kOnlinePrompt = '''你是手机相机的构图助手。分析这张竖屏取景照片，找出画面中最主要的拍摄主体（人物、动物、物件、食物等），只返回 JSON，不要 markdown 代码块或多余文字。格式：
+{"has_subject":true,"label":"主体名称（中文，不超过8个字）","bbox":[x,y,w,h],"tip":"构图建议（中文，不超过18个字）"}
+bbox 为归一化坐标，范围 0 到 1，原点在画面左上角：x=主体左边缘，y=主体上边缘，w=主体宽度，h=主体高度；bbox 要贴合主体并尽量包含完整轮廓。若看不清任何明确主体，返回 {"has_subject":false}。''';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -74,16 +97,40 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
   DateTime _zoomHoldUntil = DateTime.fromMillisecondsSinceEpoch(0);
   DateTime _lastAutoZoomAt = DateTime.fromMillisecondsSinceEpoch(0);
 
+  // 联网识别（本地算法兜底）
+  bool _onlineAi = false;
+  String _aiBase = _kAiPresets.first.base;
+  String _aiModel = _kAiPresets.first.model;
+  String _aiKey = '';
+  bool _appResumed = true;
+  bool _onlineBusy = false;
+  bool _onlineEverOk = false;
+  String _onlineLabel = '';
+  String _onlineErr = '';
+  int _onlineFailStreak = 0;
+  DateTime _lastOnlineAt = DateTime.fromMillisecondsSinceEpoch(0);
+  Timer? _onlineTimer;
+  HttpClient? _http;
+
+  bool get _onlineConfigured =>
+      _aiBase.trim().isNotEmpty && _aiModel.trim().isNotEmpty && _aiKey.trim().isNotEmpty;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _native.setMethodCallHandler(_onNativeCall);
+    _loadAiConfig();
+    _onlineTimer = Timer.periodic(const Duration(milliseconds: 350), (_) {
+      _onlineTick();
+    });
     _start();
   }
 
   @override
   void dispose() {
+    _onlineTimer?.cancel();
+    _http?.close(force: true);
     _zoomAnim?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _native.invokeMethod('stop');
@@ -92,8 +139,12 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _start();
-    if (state == AppLifecycleState.inactive) {
+    if (state == AppLifecycleState.resumed) {
+      _appResumed = true;
+      _start();
+    }
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      _appResumed = false;
       _native.invokeMethod('stop');
     }
   }
@@ -223,9 +274,20 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
         _zoomAnim?.cancel();
         _autoZooming = false;
       }
+      _lastOnlineAt = DateTime.fromMillisecondsSinceEpoch(0);
+      _onlineErr = '';
+      _onlineFailStreak = 0;
     });
     _native.invokeMethod('setComposition', {'enabled': on});
-    if (on) _toast('AI 构图已开启：把主体放进画面，按提示轻移手机');
+    if (!on) return;
+    if (_onlineAi && !_onlineConfigured) {
+      _toast('联网识别尚未配置，点「识别设置」填写 API Key；当前使用本地算法');
+      _showAiSettings();
+    } else if (_onlineAi) {
+      _toast('AI 构图已开启：联网识别优先，本地算法兜底');
+    } else {
+      _toast('AI 构图已开启：把主体放进画面，按提示轻移手机');
+    }
   }
 
   void _handleComposition(Map<String, dynamic> m) {
@@ -242,6 +304,443 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       _lastAutoZoomAt = now;
       _animateZoomTo(sug);
     }
+  }
+
+  // MARK: - 联网 AI 识别（本地算法兜底）
+
+  Future<void> _loadAiConfig() async {
+    try {
+      final raw = await _native.invokeMethod('loadAiConfig');
+      if (raw is! String || raw.trim().isEmpty) return;
+      final m = jsonDecode(raw);
+      if (m is! Map) return;
+      if (!mounted) return;
+      setState(() {
+        _onlineAi = m['enabled'] == true;
+        final b = (m['base'] as String?)?.trim() ?? '';
+        final md = (m['model'] as String?)?.trim() ?? '';
+        if (b.isNotEmpty) _aiBase = b;
+        if (md.isNotEmpty) _aiModel = md;
+        _aiKey = (m['key'] as String?)?.trim() ?? '';
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _saveAiConfig(
+      bool enabled, String base, String model, String key) async {
+    final b = base.trim();
+    final m = model.trim();
+    final k = key.trim();
+    setState(() {
+      _onlineAi = enabled;
+      _aiBase = b.isEmpty ? _kAiPresets.first.base : b;
+      _aiModel = m;
+      _aiKey = k;
+      if (!enabled) {
+        _onlineErr = '';
+        _onlineFailStreak = 0;
+        _onlineEverOk = false;
+      }
+      _lastOnlineAt = DateTime.fromMillisecondsSinceEpoch(0);
+    });
+    try {
+      await _native.invokeMethod('saveAiConfig', {
+        'json': jsonEncode({
+          'enabled': _onlineAi,
+          'base': _aiBase,
+          'model': _aiModel,
+          'key': _aiKey,
+        }),
+      });
+    } catch (_) {}
+    if (!_onlineAi || !_onlineConfigured) {
+      _native.invokeMethod('clearOnlineSubject');
+    }
+  }
+
+  String _chatUrl() {
+    var b = _aiBase.trim();
+    while (b.endsWith('/')) {
+      b = b.substring(0, b.length - 1);
+    }
+    if (b.endsWith('/chat/completions')) return b;
+    return '$b/chat/completions';
+  }
+
+  static String _shortErr(Object e) {
+    var s = e.toString().replaceAll('Exception: ', '').replaceAll('\n', ' ').trim();
+    if (s.length > 60) s = '${s.substring(0, 60)}…';
+    return s;
+  }
+
+  static String _clip(String s, int max) =>
+      s.length > max ? '${s.substring(0, max)}…' : s;
+
+  /// 定时器驱动：条件满足时抓一帧预览上传云端识别，结果写回原生侧
+  Future<void> _onlineTick({bool manual = false}) async {
+    if (_onlineBusy) return;
+    if (!_aiCompose && !manual) return;
+    if (!manual) {
+      if (!_onlineAi || !_onlineConfigured || !_appResumed || !_ready) return;
+      if (!_onlineEverOk && _onlineFailStreak >= 3) {
+        // 连续失败后降低重试频率：仍会重试，但由 _lastOnlineAt 控制节奏
+        if (DateTime.now().difference(_lastOnlineAt).inMilliseconds < 4000) return;
+      } else if (DateTime.now().difference(_lastOnlineAt).inMilliseconds < 700) {
+        return;
+      }
+    }
+    _onlineBusy = true;
+    _lastOnlineAt = DateTime.now();
+    try {
+      final raw = await _native.invokeMethod('grabAnalysisFrame');
+      if (raw is! Uint8List || raw.isEmpty) throw '取景帧未就绪';
+      final sub = await _requestOnlineSubject(raw);
+      if (sub == null) {
+        await _native.invokeMethod('clearOnlineSubject');
+        _onlineFailStreak = 0;
+        _onlineEverOk = true;
+        if (mounted) {
+          setState(() {
+            _onlineErr = '';
+            _onlineLabel = '';
+          });
+        }
+        if (manual) _toast('联网识别完成：画面中没有明确主体');
+        return;
+      }
+      final applied = await _native.invokeMethod('setOnlineSubject', sub);
+      if (applied != true) throw '模型返回的主体框无效';
+      _onlineFailStreak = 0;
+      _onlineEverOk = true;
+      if (mounted) {
+        setState(() {
+          _onlineErr = '';
+          _onlineLabel = (sub['label'] as String?) ?? '';
+        });
+      }
+      if (manual) {
+        _toast('联网识别成功：${_onlineLabel.isEmpty ? '已定位主体' : _onlineLabel}');
+      }
+    } catch (e) {
+      _onlineFailStreak++;
+      final msg = _shortErr(e);
+      _native.invokeMethod('clearOnlineSubject');
+      if (mounted) {
+        setState(() {
+          _onlineErr = msg;
+          _onlineLabel = '';
+        });
+      }
+      if (manual || _onlineFailStreak == 1) {
+        _toast('联网识别失败，已由本地算法兜底：$msg');
+      }
+    } finally {
+      _onlineBusy = false;
+    }
+  }
+
+  /// 单次云端视觉请求：返回 {x,y,w,h,label,tip}，无主体返回 null
+  Future<Map<String, dynamic>?> _requestOnlineSubject(Uint8List jpeg) async {
+    final uri = Uri.tryParse(_chatUrl());
+    if (uri == null || uri.scheme != 'https' || uri.host.isEmpty) {
+      throw '接口地址需为 https:// 开头';
+    }
+    var client = _http;
+    if (client == null) {
+      client = HttpClient()..connectionTimeout = const Duration(seconds: 8);
+      _http = client;
+    }
+    final payload = jsonEncode({
+      'model': _aiModel.trim(),
+      'temperature': 0.1,
+      'max_tokens': 300,
+      'messages': [
+        {'role': 'system', 'content': _kOnlinePrompt},
+        {
+          'role': 'user',
+          'content': [
+            {'type': 'text', 'text': '识别这张取景画面中的主要拍摄主体，只返回 JSON。'},
+            {
+              'type': 'image_url',
+              'image_url': {'url': 'data:image/jpeg;base64,${base64Encode(jpeg)}'},
+            },
+          ],
+        },
+      ],
+    });
+    final req = await client.postUrl(uri).timeout(const Duration(seconds: 10));
+    req.headers.set('Content-Type', 'application/json');
+    req.headers.set('Authorization', 'Bearer ${_aiKey.trim()}');
+    req.add(utf8.encode(payload));
+    final resp = await req.close().timeout(const Duration(seconds: 22));
+    final text =
+        await utf8.decoder.bind(resp).join().timeout(const Duration(seconds: 22));
+    if (resp.statusCode < 200 || resp.statusCode >= 300) {
+      throw 'HTTP ${resp.statusCode} ${_clip(text.replaceAll('\n', ' ').trim(), 50)}';
+    }
+    final data = jsonDecode(text);
+    if (data is! Map) throw '返回不是 JSON 对象';
+    final choices = data['choices'];
+    if (choices is! List || choices.isEmpty) throw '返回缺少 choices';
+    final first = choices.first;
+    if (first is! Map) throw '返回格式异常';
+    final msg = first['message'];
+    if (msg is! Map) throw '返回缺少 message';
+    final content = msg['content'];
+    String out;
+    if (content is String) {
+      out = content;
+    } else if (content is List) {
+      final buf = StringBuffer();
+      for (final part in content) {
+        if (part is Map && part['text'] is String) buf.write(part['text'] as String);
+      }
+      out = buf.toString();
+    } else {
+      throw '返回内容为空';
+    }
+    return _parseSubjectJson(out);
+  }
+
+  /// 容错解析模型输出中的 JSON（可能夹带 markdown 代码块或前后说明文字）
+  static Map<String, dynamic>? _parseSubjectJson(String raw) {
+    final start = raw.indexOf('{');
+    final end = raw.lastIndexOf('}');
+    if (start < 0 || end <= start) throw '模型未返回 JSON';
+    final obj = jsonDecode(raw.substring(start, end + 1));
+    if (obj is! Map) throw '模型返回格式异常';
+    if (obj['has_subject'] == false) return null;
+    List<double>? box;
+    final bb = obj['bbox'] ?? obj['box'];
+    if (bb is List && bb.length >= 4) {
+      box = [
+        for (final v in bb.take(4)) (v is num) ? v.toDouble() : double.nan,
+      ];
+    } else if (bb is Map) {
+      final x = bb['x'], y = bb['y'], w = bb['w'] ?? bb['width'], h = bb['h'] ?? bb['height'];
+      if (x is num && y is num && w is num && h is num) {
+        box = [x.toDouble(), y.toDouble(), w.toDouble(), h.toDouble()];
+      }
+    } else if (obj['x'] is num && obj['y'] is num && obj['w'] is num && obj['h'] is num) {
+      box = [
+        (obj['x'] as num).toDouble(),
+        (obj['y'] as num).toDouble(),
+        (obj['w'] as num).toDouble(),
+        (obj['h'] as num).toDouble(),
+      ];
+    }
+    if (box == null || box.any((v) => !v.isFinite)) {
+      throw '模型未给出有效的 bbox';
+    }
+    // 有些模型会按 0~1000 给坐标，这里自动归一化
+    final maxV = box.reduce(math.max);
+    if (maxV > 1.5 && maxV <= 1000) {
+      box = [for (final v in box) v / 1000.0];
+    }
+    var x = box[0].clamp(0.0, 1.0).toDouble();
+    var y = box[1].clamp(0.0, 1.0).toDouble();
+    var w = box[2].abs().clamp(0.02, 1.0).toDouble();
+    var h = box[3].abs().clamp(0.02, 1.0).toDouble();
+    if (w > 0.98) w = 0.98;
+    if (h > 0.98) h = 0.98;
+    if (x + w > 1.0) x = math.max(0.0, 1.0 - w);
+    if (y + h > 1.0) y = math.max(0.0, 1.0 - h);
+    final label = _clip((obj['label'] ?? '').toString().trim(), 10);
+    final tip = _clip((obj['tip'] ?? '').toString().trim(), 20);
+    return {'x': x, 'y': y, 'w': w, 'h': h, 'label': label, 'tip': tip};
+  }
+
+  Future<void> _showAiSettings() async {
+    final baseCtl = TextEditingController(text: _aiBase);
+    final modelCtl = TextEditingController(text: _aiModel);
+    final keyCtl = TextEditingController(text: _aiKey);
+    var enabled = _onlineAi;
+    var testMsg = '';
+
+    InputDecoration deco(String hint) => InputDecoration(
+          hintText: hint,
+          hintStyle: const TextStyle(color: Colors.white30, fontSize: 12),
+          isDense: true,
+          filled: true,
+          fillColor: Colors.white10,
+          contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 10),
+          border: OutlineInputBorder(
+            borderRadius: BorderRadius.circular(10),
+            borderSide: BorderSide.none,
+          ),
+        );
+
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF17171B),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (sheetCtx, setSheet) {
+          Widget field(String label, TextEditingController ctl,
+              {bool obscure = false, String? hint}) {
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 8),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(label,
+                      style: const TextStyle(color: Colors.white70, fontSize: 11)),
+                  const SizedBox(height: 3),
+                  TextField(
+                    controller: ctl,
+                    obscureText: obscure,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    style: const TextStyle(color: Colors.white, fontSize: 12.5),
+                    decoration: deco(hint ?? ''),
+                    onChanged: (_) => setSheet(() {}),
+                  ),
+                ],
+              ),
+            );
+          }
+
+          return Padding(
+            padding: EdgeInsets.only(
+              left: 16,
+              right: 16,
+              top: 14,
+              bottom: MediaQuery.of(sheetCtx).viewInsets.bottom + 16,
+            ),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text('联网 AI 识别主体',
+                          style: TextStyle(
+                              color: Colors.white,
+                              fontSize: 15,
+                              fontWeight: FontWeight.w600)),
+                      Switch(
+                        value: enabled,
+                        activeColor: Colors.amber,
+                        onChanged: (v) => setSheet(() => enabled = v),
+                      ),
+                    ],
+                  ),
+                  const Text(
+                    '开启后优先用云端视觉模型识别主体并给出构图建议；断网、超时或接口报错时自动退回本地算法，引导不中断。',
+                    style: TextStyle(color: Colors.white60, fontSize: 11.5, height: 1.4),
+                  ),
+                  const SizedBox(height: 10),
+                  Wrap(
+                    spacing: 6,
+                    runSpacing: 4,
+                    children: [
+                      for (final p in _kAiPresets)
+                        ChoiceChip(
+                          label: Text(p.name, style: const TextStyle(fontSize: 11)),
+                          selected: baseCtl.text.trim() == p.base,
+                          selectedColor: Colors.amber,
+                          backgroundColor: Colors.white12,
+                          labelStyle: TextStyle(
+                              color:
+                                  baseCtl.text.trim() == p.base ? Colors.black : Colors.white),
+                          onSelected: (_) {
+                            setSheet(() {
+                              baseCtl.text = p.base;
+                              modelCtl.text = p.model;
+                            });
+                          },
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  field('接口地址（OpenAI 兼容）', baseCtl,
+                      hint: 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
+                  field('模型名称', modelCtl, hint: '如 qwen-vl-plus / glm-4v-flash'),
+                  field('API Key', keyCtl, obscure: true, hint: '只保存在本机'),
+                  const Text(
+                    '密钥只写入本机存储；取景帧（512px JPEG）直接发往你填写的接口，不经过任何第三方中转。豆包方舟需填控制台里的模型名或接入点 ID。',
+                    style: TextStyle(color: Colors.white38, fontSize: 10.5, height: 1.4),
+                  ),
+                  if (testMsg.isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(testMsg,
+                        style: const TextStyle(color: Colors.amber, fontSize: 11.5)),
+                  ],
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: FilledButton(
+                          style: FilledButton.styleFrom(
+                              backgroundColor: Colors.amber,
+                              foregroundColor: Colors.black),
+                          onPressed: () async {
+                            await _saveAiConfig(
+                                enabled, baseCtl.text, modelCtl.text, keyCtl.text);
+                            if (!sheetCtx.mounted) return;
+                            Navigator.pop(sheetCtx);
+                            if (enabled && !_onlineConfigured) {
+                              _toast('已开启联网识别，请补全模型名称和 API Key');
+                            } else {
+                              _toast(enabled
+                                  ? '已保存，联网识别已就绪'
+                                  : '已关闭联网识别，继续使用本地算法');
+                            }
+                            if (enabled && _onlineConfigured) {
+                              _onlineTick(manual: true);
+                            }
+                          },
+                          child: const Text('保存'),
+                        ),
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: OutlinedButton(
+                          style: OutlinedButton.styleFrom(
+                            foregroundColor: Colors.white,
+                            side: const BorderSide(color: Colors.white24),
+                          ),
+                          onPressed: () async {
+                            await _saveAiConfig(
+                                enabled, baseCtl.text, modelCtl.text, keyCtl.text);
+                            if (!enabled) {
+                              if (sheetCtx.mounted) {
+                                setSheet(() => testMsg = '已关闭联网识别，无需测试');
+                              }
+                              return;
+                            }
+                            if (!_onlineConfigured) {
+                              if (sheetCtx.mounted) {
+                                setSheet(() => testMsg = '请先填写模型名称和 API Key');
+                              }
+                              return;
+                            }
+                            if (sheetCtx.mounted) setSheet(() => testMsg = '正在测试联网识别…');
+                            await _onlineTick(manual: true);
+                            if (!sheetCtx.mounted) return;
+                            setSheet(() {
+                              testMsg = _onlineErr.isEmpty
+                                  ? '识别成功：${_onlineLabel.isEmpty ? '已识别主体（画面中无明显主体）' : _onlineLabel}'
+                                  : '识别失败：$_onlineErr（已自动由本地算法兜底）';
+                            });
+                          },
+                          child: const Text('测试识别'),
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    baseCtl.dispose();
+    modelCtl.dispose();
+    keyCtl.dispose();
   }
 
   String _dirPhrase(double mx, double my) {
@@ -325,8 +824,11 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
       _zoom = 1.0;
       _comp = null;
       _zoomHoldUntil = DateTime.now().add(const Duration(seconds: 1));
+      _lastOnlineAt = DateTime.fromMillisecondsSinceEpoch(0);
+      _onlineLabel = '';
     });
     _native.invokeMethod('setZoom', {'level': 1.0});
+    _native.invokeMethod('clearOnlineSubject');
   }
 
   _PreviewMap _previewMap(Size size) {
@@ -501,6 +1003,31 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     final my = ok ? (comp['moveY'] as num?)?.toDouble() ?? 0 : 0.0;
     final showArrow = ok && !ready && (mx * mx + my * my) > 0.0025;
     final arrowAngle = math.atan2(mx, -my);
+    final src = comp == null ? '' : (comp['source']?.toString() ?? '');
+    final subjectLabel = comp == null ? '' : (comp['label']?.toString() ?? '');
+    final tip = comp == null ? '' : (comp['tip']?.toString() ?? '');
+    final onlineActive = _onlineAi && ok && src == 'online';
+
+    // 识别来源徽标：联网识别成功（青）/ 本地兜底（橙）/ 未开启联网（白）
+    String badge;
+    Color badgeColor;
+    if (!_onlineAi) {
+      badge = '本地识别';
+      badgeColor = Colors.white70;
+    } else if (onlineActive) {
+      badge = subjectLabel.isEmpty ? '联网识别' : '联网识别 · $subjectLabel';
+      badgeColor = Colors.cyanAccent;
+    } else if (!_onlineConfigured) {
+      badge = '本地兜底 · 未配置密钥';
+      badgeColor = Colors.orangeAccent;
+    } else if (_onlineErr.isNotEmpty) {
+      badge = '本地兜底 · 联网失败';
+      badgeColor = Colors.orangeAccent;
+    } else {
+      badge = comp == null ? '联网识别中…' : '本地兜底 · 等待联网结果';
+      badgeColor = Colors.orangeAccent;
+    }
+
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
       decoration: BoxDecoration(
@@ -508,44 +1035,88 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
         borderRadius: BorderRadius.circular(16),
         border: Border.all(color: ready ? kReadyColor : Colors.white24, width: 1),
       ),
-      child: Row(children: [
-        Container(
-          width: 40,
-          height: 40,
-          alignment: Alignment.center,
-          decoration: BoxDecoration(
-            shape: BoxShape.circle,
-            border: Border.all(color: accent, width: 2.5),
-          ),
-          child: Text(ok ? '$score' : '--',
-              style: TextStyle(color: accent, fontSize: 13, fontWeight: FontWeight.w600)),
-        ),
-        const SizedBox(width: 10),
-        if (showArrow) ...[
-          Transform.rotate(
-            angle: arrowAngle,
-            child: Icon(Icons.arrow_upward_rounded, color: Colors.amber, size: 22),
-          ),
-          const SizedBox(width: 4),
-        ],
-        Expanded(
-          child: Text(_guideText(comp),
-              style: const TextStyle(color: Colors.white, fontSize: 12.5, height: 1.25)),
-        ),
-        const SizedBox(width: 6),
-        GestureDetector(
-          onTap: () => setState(() => _autoZoom = !_autoZoom),
-          child: Container(
-            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+      child: Column(mainAxisSize: MainAxisSize.min, children: [
+        Row(children: [
+          Container(
+            width: 40,
+            height: 40,
+            alignment: Alignment.center,
             decoration: BoxDecoration(
-              color: _autoZoom ? Colors.amber : Colors.white24,
-              borderRadius: BorderRadius.circular(10),
+              shape: BoxShape.circle,
+              border: Border.all(color: accent, width: 2.5),
             ),
-            child: Text(_autoZoom ? '自动缩放·开' : '自动缩放·关',
+            child: Text(ok ? '$score' : '--',
                 style: TextStyle(
-                    color: _autoZoom ? Colors.black : Colors.white70, fontSize: 10)),
+                    color: accent, fontSize: 13, fontWeight: FontWeight.w600)),
           ),
-        ),
+          const SizedBox(width: 10),
+          if (showArrow) ...[
+            Transform.rotate(
+              angle: arrowAngle,
+              child: const Icon(Icons.arrow_upward_rounded,
+                  color: Colors.amber, size: 22),
+            ),
+            const SizedBox(width: 4),
+          ],
+          Expanded(
+            child: Text(_guideText(comp),
+                style: const TextStyle(
+                    color: Colors.white, fontSize: 12.5, height: 1.25)),
+          ),
+          const SizedBox(width: 6),
+          GestureDetector(
+            onTap: () => setState(() => _autoZoom = !_autoZoom),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 5),
+              decoration: BoxDecoration(
+                color: _autoZoom ? Colors.amber : Colors.white24,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Text(_autoZoom ? '自动缩放·开' : '自动缩放·关',
+                  style: TextStyle(
+                      color: _autoZoom ? Colors.black : Colors.white70,
+                      fontSize: 10)),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 6),
+        Row(children: [
+          Container(
+            width: 6,
+            height: 6,
+            decoration: BoxDecoration(shape: BoxShape.circle, color: badgeColor),
+          ),
+          const SizedBox(width: 5),
+          Expanded(
+            child: Text(badge,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: badgeColor, fontSize: 10.5)),
+          ),
+          GestureDetector(
+            onTap: _showAiSettings,
+            behavior: HitTestBehavior.opaque,
+            child: const Padding(
+              padding: EdgeInsets.fromLTRB(8, 2, 2, 2),
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                Icon(Icons.tune, size: 13, color: Colors.white70),
+                SizedBox(width: 3),
+                Text('识别设置',
+                    style: TextStyle(color: Colors.white70, fontSize: 10.5)),
+              ]),
+            ),
+          ),
+        ]),
+        if (onlineActive && tip.isNotEmpty) ...[
+          const SizedBox(height: 3),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: Text('AI 建议：$tip',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(color: Colors.white70, fontSize: 11)),
+          ),
+        ],
       ]),
     );
   }
