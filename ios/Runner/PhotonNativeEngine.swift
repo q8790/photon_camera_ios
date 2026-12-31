@@ -6,7 +6,7 @@ import Photos
 import UIKit
 import UniformTypeIdentifiers
 
-/// 13 项 Color Recipes + LUT 参数，与 Dart 侧逐字段对应
+/// 13 项 Color Recipes + LUT 参数，与 Dart 侧逐字段对应（20 个 Float = 80 字节）
 struct PhotonUniforms {
     var exposure: Float = 0
     var contrast: Float = 0
@@ -39,11 +39,15 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private let textures: FlutterTextureRegistry
     private var textureId: Int64 = -1
 
-    private let metalDevice: MTLDevice
-    private let commandQueue: MTLCommandQueue
-    private let renderPipeline: MTLRenderPipelineState
-    private let uniformBuffer: MTLBuffer
+    // Metal 资源全部可空：初始化失败不崩溃，只在 start 时向 Dart 报错
+    private let metalDevice: MTLDevice?
+    private let commandQueue: MTLCommandQueue?
+    private let renderPipeline: MTLRenderPipelineState?
+    private let initError: String?
     private var cvCache: CVMetalTextureCache?
+
+    /// 同时保护 uniforms 与 lutTexture 的读写，避免主线程与视频线程竞争
+    private let uniformLock = NSLock()
     private var lutTexture: MTLTexture?
     private var uniforms = PhotonUniforms()
 
@@ -67,34 +71,60 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     private var burstTag = "burst"
     private var motionTag = "motion"
     private var lutSize: Int = 33
-    private var lutValues: [Float] = [] // r,g,b 顺序，33^3
+    private var lutValues: [Float] = []
     private var running = false
 
     init(messenger: FlutterBinaryMessenger, textureRegistry: FlutterTextureRegistry) {
         self.channel = FlutterMethodChannel(name: "photon_camera/native", binaryMessenger: messenger)
         self.textures = textureRegistry
-        guard let dev = MTLCreateSystemDefaultDevice() else {
-            fatalError("Metal is not available on this device")
+
+        var device: MTLDevice?
+        var queue: MTLCommandQueue?
+        var pipeline: MTLRenderPipelineState?
+        var failure: String?
+
+        if let dev = MTLCreateSystemDefaultDevice() {
+            device = dev
+            if let q = dev.makeCommandQueue() {
+                queue = q
+                do {
+                    let lib = try dev.makeLibrary(source: kPhotonShaderSource, options: nil)
+                    guard let vfn = lib.makeFunction(name: "photonVertex"),
+                          let ffn = lib.makeFunction(name: "photonFragment") else {
+                        throw NSError(domain: "PhotonMetal", code: 1,
+                                      userInfo: [NSLocalizedDescriptionKey: "着色器入口函数缺失"])
+                    }
+                    let desc = MTLRenderPipelineDescriptor()
+                    desc.vertexFunction = vfn
+                    desc.fragmentFunction = ffn
+                    desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+                    pipeline = try dev.makeRenderPipelineState(descriptor: desc)
+                } catch {
+                    failure = "Metal 着色器编译失败：\(error.localizedDescription)"
+                }
+            } else {
+                failure = "无法创建 Metal 命令队列"
+            }
+        } else {
+            failure = "当前设备不支持 Metal"
         }
-        self.metalDevice = dev
-        self.commandQueue = dev.makeCommandQueue()!
-        do {
-            let lib = try dev.makeLibrary(source: kPhotonShaderSource, options: nil)
-            let desc = MTLRenderPipelineDescriptor()
-            desc.vertexFunction = lib.makeFunction(name: "photonVertex")
-            desc.fragmentFunction = lib.makeFunction(name: "photonFragment")
-            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            self.renderPipeline = try dev.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            fatalError("Metal shader compile failed: \(error)")
-        }
-        self.uniformBuffer = dev.makeBuffer(length: MemoryLayout<PhotonUniforms>.size, options: [])!
-        CVMetalTextureCacheCreate(nil, nil, dev, nil, &cvCache)
+
+        self.metalDevice = device
+        self.commandQueue = queue
+        self.renderPipeline = pipeline
+        self.initError = failure
 
         super.init()
+
+        if let dev = device {
+            CVMetalTextureCacheCreate(nil, nil, dev, nil, &cvCache)
+        }
         self.textureId = textureRegistry.register(self)
-        self.lutValues = PhotonNativeEngine.identityLut(33)
-        self.lutTexture = makeLutTexture(self.lutValues, size: 33)
+        if failure == nil {
+            let values = PhotonNativeEngine.identityLut(33)
+            self.lutValues = values
+            self.lutTexture = makeLutTexture(values, size: 33)
+        }
         channel.setMethodCallHandler { [weak self] call, result in
             self?.handle(call, result: result)
         }
@@ -123,7 +153,10 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         case "start":
             startCamera(result: result)
         case "stop":
-            if running { session.stopRunning(); running = false }
+            if running {
+                session.stopRunning()
+                running = false
+            }
             result(nil)
         case "setRecipe":
             applyRecipe(args)
@@ -134,13 +167,18 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             applyBuiltinLut(name, strength: Float(strength))
             result(nil)
         case "clearLut":
+            uniformLock.lock()
             uniforms.lutEnabled = 0
+            uniformLock.unlock()
             result(nil)
         case "pickLutFile":
             pickLutFile(result: result)
         case "parseLutText":
             let text = args["text"] as? String ?? ""
-            let ok = applyCubeLut(text, strength: uniforms.lutStrength)
+            uniformLock.lock()
+            let strength = uniforms.lutStrength
+            uniformLock.unlock()
+            let ok = applyCubeLut(text, strength: strength)
             result(ok)
         case "setZoom":
             let z = args["level"] as? Double ?? 1.0
@@ -154,7 +192,10 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         case "switchCamera":
             switchCamera(result: result)
         case "setMirror":
-            uniforms.mirror = (args["enabled"] as? Bool ?? false) ? 1 : 0
+            let mirror: Float = (args["enabled"] as? Bool ?? false) ? 1 : 0
+            uniformLock.lock()
+            uniforms.mirror = mirror
+            uniformLock.unlock()
             result(nil)
         case "capture":
             let mode = args["mode"] as? String ?? "photo"
@@ -167,14 +208,27 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     // MARK: - 相机生命周期
 
     private func startCamera(result: @escaping FlutterResult) {
+        if renderPipeline == nil || commandQueue == nil || cvCache == nil {
+            result(FlutterError(code: "native_init", message: initError ?? "原生渲染初始化失败", details: nil))
+            return
+        }
+        if running {
+            result(["textureId": textureId,
+                    "maxZoom": Double(currentDevice?.maxAvailableVideoZoomFactor ?? 2.0)])
+            return
+        }
         requestPermissions {
             DispatchQueue.main.async {
-                self.configureSession()
-                if !self.running {
-                    self.session.startRunning()
-                    self.running = true
+                guard self.configureSession() else {
+                    result(FlutterError(code: "no_camera",
+                                        message: "未获得相机权限或未找到摄像头，请到 设置 > PhotonCamera 授权相机",
+                                        details: nil))
+                    return
                 }
-                result(["textureId": self.textureId, "maxZoom": self.currentDevice?.maxAvailableVideoZoomFactor ?? 2.0])
+                self.session.startRunning()
+                self.running = true
+                result(["textureId": self.textureId,
+                        "maxZoom": Double(self.currentDevice?.maxAvailableVideoZoomFactor ?? 2.0)])
             }
         }
     }
@@ -202,19 +256,21 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         group.notify(queue: .main) { done() }
     }
 
-    private func configureSession() {
+    /// 配置采集会话；成功配置了摄像头输入返回 true
+    private func configureSession() -> Bool {
         session.beginConfiguration()
         session.sessionPreset = .hd1920x1080
 
         if let input = currentInput {
             session.removeInput(input)
+            currentInput = nil
         }
         let pos: AVCaptureDevice.Position = isFront ? .front : .back
         guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: pos),
               let input = try? AVCaptureDeviceInput(device: device),
               session.canAddInput(input) else {
             session.commitConfiguration()
-            return
+            return false
         }
         session.addInput(input)
         currentInput = input
@@ -227,6 +283,9 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             out.alwaysDiscardsLateVideoFrames = true
             if session.canAddOutput(out) {
                 session.addOutput(out)
+                if let conn = out.connection(with: .video), conn.isVideoOrientationSupported {
+                    conn.videoOrientation = .portrait
+                }
                 videoOutput = out
             }
         }
@@ -235,6 +294,9 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             out.isHighResolutionCaptureEnabled = true
             if session.canAddOutput(out) {
                 session.addOutput(out)
+                if let conn = out.connection(with: .video), conn.isVideoOrientationSupported {
+                    conn.videoOrientation = .portrait
+                }
                 photoOutput = out
             }
         }
@@ -242,24 +304,32 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             let out = AVCaptureMovieFileOutput()
             if session.canAddOutput(out) {
                 session.addOutput(out)
+                if let conn = out.connection(with: .video), conn.isVideoOrientationSupported {
+                    conn.videoOrientation = .portrait
+                }
                 movieOutput = out
             }
         }
         session.commitConfiguration()
+
+        uniformLock.lock()
         uniforms.mirror = isFront ? 1 : 0
+        uniformLock.unlock()
+        return videoOutput != nil
     }
 
     private func switchCamera(result: @escaping FlutterResult) {
         isFront = !isFront
-        configureSession()
-        result(["front": isFront])
+        let ok = configureSession()
+        result(["front": isFront, "ok": ok])
     }
 
     private func setZoom(_ level: Float) {
         guard let d = currentDevice else { return }
         do {
             try d.lockForConfiguration()
-            d.videoZoomFactor = CGFloat(max(1.0, min(level, Float(d.maxAvailableVideoZoomFactor))))
+            let maxZoom = Float(d.maxAvailableVideoZoomFactor)
+            d.videoZoomFactor = CGFloat(max(1.0, min(level, maxZoom)))
             d.unlockForConfiguration()
         } catch {}
     }
@@ -283,6 +353,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         func f(_ key: String, _ fallback: Float = 0) -> Float {
             (args[key] as? NSNumber)?.floatValue ?? fallback
         }
+        uniformLock.lock()
         uniforms.exposure = f("exposure")
         uniforms.contrast = f("contrast")
         uniforms.highlights = f("highlights")
@@ -296,6 +367,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         uniforms.bleachBypass = f("bleachBypass")
         uniforms.bloom = f("bloom")
         uniforms.sharpen = f("sharpen")
+        uniformLock.unlock()
     }
 
     // MARK: - 3D LUT（2D atlas + 三线性插值）
@@ -360,12 +432,15 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
                 }
             }
         }
+        let tex = makeLutTexture(values, size: n)
+        uniformLock.lock()
         lutValues = values
         lutSize = n
-        lutTexture = makeLutTexture(values, size: n)
+        lutTexture = tex
         uniforms.lutSize = Float(n)
         uniforms.lutEnabled = name.isEmpty ? 0 : 1
         uniforms.lutStrength = strength
+        uniformLock.unlock()
     }
 
     /// 解析标准 .cube 文件并归一化重采样到 33^3
@@ -400,12 +475,15 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
                 }
             }
         }
+        let tex = makeLutTexture(out, size: n)
+        uniformLock.lock()
         lutValues = out
         lutSize = n
-        lutTexture = makeLutTexture(out, size: n)
+        lutTexture = tex
         uniforms.lutSize = Float(n)
         uniforms.lutEnabled = 1
         uniforms.lutStrength = strength
+        uniformLock.unlock()
         return true
     }
 
@@ -431,6 +509,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     }
 
     private func makeLutTexture(_ values: [Float], size n: Int) -> MTLTexture? {
+        guard let dev = metalDevice else { return nil }
         let w = 8 * n, h = 8 * n
         var bytes = [UInt8](repeating: 0, count: w * h * 4)
         for b in 0..<n {
@@ -448,7 +527,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = .shaderRead
-        guard let tex = metalDevice.makeTexture(descriptor: desc) else { return nil }
+        guard let tex = dev.makeTexture(descriptor: desc) else { return nil }
         bytes.withUnsafeBytes { raw in
             tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0,
                         withBytes: raw.baseAddress!, bytesPerRow: w * 4)
@@ -462,8 +541,18 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             let picker = UIDocumentPickerViewController(forOpeningContentTypes: [ut], asCopy: true)
             picker.delegate = self
             picker.allowsMultipleSelection = false
-            let top = UIApplication.shared.windows.first?.rootViewController
-            top?.present(picker, animated: true)
+            var host: UIViewController?
+            if let scene = UIApplication.shared.connectedScenes
+                .compactMap({ $0 as? UIWindowScene })
+                .first(where: { $0.activationState == .foregroundActive }) {
+                host = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            }
+            if host == nil {
+                host = UIApplication.shared.windows.first?.rootViewController
+            }
+            while let p = host?.presentedViewController { host = p }
+            guard let top = host else { result(false); return }
+            top.present(picker, animated: true)
             result(true)
         }
     }
@@ -471,7 +560,10 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
         controller.dismiss(animated: true)
         guard let url = urls.first, let text = try? String(contentsOf: url, encoding: .utf8) else { return }
-        let ok = applyCubeLut(text, strength: uniforms.lutStrength)
+        uniformLock.lock()
+        let strength = uniforms.lutStrength
+        uniformLock.unlock()
+        let ok = applyCubeLut(text, strength: strength)
         channel.invokeMethod("onLutPicked", arguments: ["ok": ok, "name": url.lastPathComponent])
     }
 
@@ -480,7 +572,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer,
                        from connection: AVCaptureConnection) {
         guard let src = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-        guard let rendered = renderPixelBuffer(src) else { return }
+        guard let rendered = renderPreview(src) else { return }
         bufferLock.lock()
         latestBuffer = rendered
         bufferLock.unlock()
@@ -500,29 +592,40 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         poolHeight = height
     }
 
-    private func renderPixelBuffer(_ src: CVPixelBuffer) -> CVPixelBuffer? {
+    private func renderPreview(_ src: CVPixelBuffer) -> CVPixelBuffer? {
         let w = CVPixelBufferGetWidth(src)
         let h = CVPixelBufferGetHeight(src)
         ensurePool(width: w, height: h)
-        guard let pool = pixelBufferPool, let cache = cvCache, let lut = lutTexture else { return nil }
+        guard let pool = pixelBufferPool else { return nil }
         var dst: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &dst) == kCVReturnSuccess, let out = dst else { return nil }
+        guard render(src: src, dst: out) else { return nil }
+        return out
+    }
+
+    /// 预览与成片共用的 Metal 渲染（线程安全：每次调用独立快照 uniform 与 LUT 引用）
+    private func render(src: CVPixelBuffer, dst: CVPixelBuffer) -> Bool {
+        guard let pipeline = renderPipeline, let queue = commandQueue, let cache = cvCache else { return false }
+        let w = CVPixelBufferGetWidth(src)
+        let h = CVPixelBufferGetHeight(src)
 
         var srcTexRef: CVMetalTexture?
         var dstTexRef: CVMetalTexture?
         let st = CVMetalTextureCacheCreateTextureFromImage(nil, cache, src, nil, .bgra8Unorm, w, h, 0, &srcTexRef)
-        let dt = CVMetalTextureCacheCreateTextureFromImage(nil, cache, out, nil, .bgra8Unorm, w, h, 0, &dstTexRef)
+        let dt = CVMetalTextureCacheCreateTextureFromImage(nil, cache, dst, nil, .bgra8Unorm, w, h, 0, &dstTexRef)
         guard st == kCVReturnSuccess, dt == kCVReturnSuccess,
               let srcRef = srcTexRef, let dstRef = dstTexRef,
               let srcTex = CVMetalTextureGetTexture(srcRef),
-              let dstTex = CVMetalTextureGetTexture(dstRef) else { return nil }
+              let dstTex = CVMetalTextureGetTexture(dstRef) else { return false }
 
-        uniforms.time = Float(CFAbsoluteTimeGetCurrent())
-        uniforms.width = Float(w)
-        uniforms.height = Float(h)
-        withUnsafePointer(to: &uniforms) { ptr in
-            uniformBuffer.contents().copyMemory(from: ptr, byteCount: MemoryLayout<PhotonUniforms>.size)
-        }
+        uniformLock.lock()
+        var u = uniforms
+        let lut = lutTexture
+        uniformLock.unlock()
+        guard let lutTex = lut else { return false }
+        u.time = Float(CFAbsoluteTimeGetCurrent())
+        u.width = Float(w)
+        u.height = Float(h)
 
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = dstTex
@@ -530,23 +633,25 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
-        guard let cmd = commandQueue.makeCommandBuffer(),
-              let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return nil }
-        enc.setRenderPipelineState(renderPipeline)
+        guard let cmd = queue.makeCommandBuffer(),
+              let enc = cmd.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        enc.setRenderPipelineState(pipeline)
         enc.setFragmentTexture(srcTex, index: 0)
-        enc.setFragmentTexture(lut, index: 1)
-        enc.setFragmentBuffer(uniformBuffer, offset: 0, index: 0)
+        enc.setFragmentTexture(lutTex, index: 1)
+        withUnsafeBytes(of: &u) { raw in
+            enc.setFragmentBytes(raw.baseAddress!, length: MemoryLayout<PhotonUniforms>.size, index: 0)
+        }
         enc.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         enc.endEncoding()
         cmd.commit()
         cmd.waitUntilCompleted()
-        return out
+        return true
     }
 
     // MARK: - 拍照 / 连拍 / 动态 / 幻影
 
     private func capture(mode: String, result: @escaping FlutterResult) {
-        guard let photoOut = photoOutput else { result(false); return }
+        guard running, let photoOut = photoOutput else { result(false); return }
         let settings = AVCapturePhotoSettings()
         settings.isHighResolutionPhotoEnabled = true
         let tag = "\(mode)_\(Int(Date().timeIntervalSince1970 * 1000))"
@@ -563,7 +668,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     }
 
     private func startMotionRecording(tag: String) {
-        guard let movieOut = movieOutput else { return }
+        guard let movieOut = movieOutput, !movieOut.isRecording else { return }
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(tag).mov")
         try? FileManager.default.removeItem(at: url)
         movieOut.startRecording(to: url, recordingDelegate: self)
@@ -575,8 +680,46 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto,
                      error: Error?) {
         guard error == nil, let data = photo.fileDataRepresentation(),
-              let ci = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
-        let w = Int(ci.extent.width), h = Int(ci.extent.height)
+              let ci0 = CIImage(data: data, options: [.applyOrientationProperty: true]) else { return }
+        var ci = ci0
+        let ext0 = ci.extent
+        guard ext0.width.isFinite, ext0.height.isFinite, ext0.width >= 1, ext0.height >= 1 else { return }
+
+        // 限制长边 3072，避免高像素机型成片缓冲内存峰值过高导致闪退
+        let maxSide: CGFloat = 3072
+        let longSide = max(ext0.width, ext0.height)
+        if longSide > maxSide {
+            let s = maxSide / longSide
+            ci = ci.transformed(by: CGAffineTransform(scaleX: s, y: s))
+        }
+        let ext1 = ci.extent
+        if ext1.origin.x != 0 || ext1.origin.y != 0 {
+            ci = ci.transformed(by: CGAffineTransform(translationX: -ext1.origin.x, y: -ext1.origin.y))
+        }
+        let ext2 = ci.extent
+        let w = max(1, Int(ext2.width.rounded()))
+        let h = max(1, Int(ext2.height.rounded()))
+        guard w <= 8192, h <= 8192 else { return }
+
+        guard let srcBuf = makeBgraBuffer(w: w, h: h), let dstBuf = makeBgraBuffer(w: w, h: h) else { return }
+        ciContext.render(ci, to: srcBuf)
+        guard render(src: srcBuf, dst: dstBuf) else { return }
+        savePixelBufferToPhotos(dstBuf)
+
+        if burstRemaining > 1 {
+            burstRemaining -= 1
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { [weak self] in
+                guard let s = self, let out = s.photoOutput else { return }
+                let st = AVCapturePhotoSettings()
+                st.isHighResolutionPhotoEnabled = false
+                out.capturePhoto(with: st, delegate: s)
+            }
+        } else {
+            burstRemaining = 0
+        }
+    }
+
+    private func makeBgraBuffer(w: Int, h: Int) -> CVPixelBuffer? {
         let attrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
             kCVPixelBufferWidthKey as String: w,
@@ -584,33 +727,37 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
         ]
         var pb: CVPixelBuffer?
-        guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
-              let src = pb else { return }
-        ciContext.render(ci, to: src)
-        guard let rendered = renderPixelBuffer(src) else { return }
-        saveImageToPhotos(rendered)
-
-        if burstRemaining > 1 {
-            burstRemaining -= 1
-            DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) { [weak self] in
-                guard let s = self else { return }
-                let st = AVCapturePhotoSettings()
-                st.isHighResolutionPhotoEnabled = false
-                s.photoOutput?.capturePhoto(with: st, delegate: s)
-            }
+        guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess else {
+            return nil
         }
+        return pb
     }
 
-    private func saveImageToPhotos(_ pb: CVPixelBuffer) {
+    private func savePixelBufferToPhotos(_ pb: CVPixelBuffer) {
         let ci = CIImage(cvPixelBuffer: pb)
         guard let cg = ciContext.createCGImage(ci, from: ci.extent) else { return }
         let data = UIImage(cgImage: cg).jpegData(compressionQuality: 0.95)
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("photon_\(UUID().uuidString).jpg")
         try? data?.write(to: url)
         guard FileManager.default.fileExists(atPath: url.path) else { return }
-        PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
-        } completionHandler: { _, _ in
+
+        let performSave: () -> Void = {
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromImage(atFileURL: url)
+            } completionHandler: { _, _ in
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .authorized || status == .limited {
+            performSave()
+        } else if status == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { newStatus in
+                if newStatus == .authorized || newStatus == .limited {
+                    DispatchQueue.main.async { performSave() }
+                }
+            }
+        } else {
             try? FileManager.default.removeItem(at: url)
         }
     }
@@ -618,9 +765,23 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
     func fileOutput(_ output: AVCaptureFileOutput, didFinishRecordingTo outputFileURL: URL,
                     from connections: [AVCaptureConnection], error: Error?) {
         guard error == nil else { try? FileManager.default.removeItem(at: outputFileURL); return }
-        PHPhotoLibrary.shared().performChanges {
-            PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: outputFileURL)
-        } completionHandler: { _, _ in
+        let performSave: () -> Void = {
+            PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: outputFileURL)
+            } completionHandler: { _, _ in
+                try? FileManager.default.removeItem(at: outputFileURL)
+            }
+        }
+        let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+        if status == .authorized || status == .limited {
+            performSave()
+        } else if status == .notDetermined {
+            PHPhotoLibrary.requestAuthorization(for: .addOnly) { newStatus in
+                if newStatus == .authorized || newStatus == .limited {
+                    DispatchQueue.main.async { performSave() }
+                }
+            }
+        } else {
             try? FileManager.default.removeItem(at: outputFileURL)
         }
     }
