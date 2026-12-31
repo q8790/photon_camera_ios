@@ -1,11 +1,7 @@
-import 'package:camera/camera.dart';
-import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:gal/gal.dart';
 
 import 'color_recipes.dart';
-import 'lut3d.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -36,330 +32,356 @@ class CameraPage extends StatefulWidget {
 }
 
 class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
-  List<CameraDescription> _cameras = [];
-  CameraController? _controller;
-  int _cameraIndex = 0;
+  static const MethodChannel _native = MethodChannel('photon_camera/native');
+
+  int? _textureId;
   bool _ready = false;
   String? _error;
+  String _toastText = '';
+  bool _busy = false;
 
   ShootMode _mode = ShootMode.photo;
   ColorRecipe _recipe = kRecipes[1]; // 默认：徕卡生动
-  Lut3D? _lut;
+  String _lutName = '关闭';
+  String? _customLutName;
   double _lutStrength = 0.85;
   double _zoom = 1.0;
   double _maxZoom = 2.0;
   bool _showGrid = false;
-  bool _processing = false;
-  String _status = '';
-
-  final List<Lut3D> _builtinLuts = [
-    buildBuiltinLut('cinematic'),
-    buildBuiltinLut('leica'),
-    buildBuiltinLut('fuji'),
-  ];
+  bool _showTuning = false;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _initCamera();
+    _native.setMethodCallHandler(_onNativeCall);
+    _start();
   }
 
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    _controller?.dispose();
+    _native.invokeMethod('stop');
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    final ctrl = _controller;
-    if (ctrl == null || !ctrl.value.isInitialized) return;
+    if (state == AppLifecycleState.resumed && !_ready) _start();
     if (state == AppLifecycleState.inactive) {
-      ctrl.dispose();
-      setState(() => _ready = false);
-    } else if (state == AppLifecycleState.resumed) {
-      _initCamera();
+      _native.invokeMethod('stop');
     }
   }
 
-  Future<void> _initCamera({int? index}) async {
-    try {
-      if (_cameras.isEmpty) _cameras = await availableCameras();
-      if (_cameras.isEmpty) {
-        setState(() => _error = '未找到可用摄像头');
-        return;
+  Future<void> _onNativeCall(MethodCall call) async {
+    if (call.method == 'onLutPicked') {
+      final args = Map<String, dynamic>.from(call.arguments as Map);
+      final ok = args['ok'] == true;
+      final name = args['name']?.toString() ?? '自定义 LUT';
+      if (ok && mounted) {
+        setState(() {
+          _customLutName = name;
+          _lutName = name;
+        });
+        _toast('已载入 LUT：$name');
+      } else {
+        _toast('LUT 解析失败，请检查 .cube 文件');
       }
-      int target = index ?? _cameraIndex;
-      if (target >= _cameras.length) target = 0;
-      _controller?.dispose();
-      final preset = _mode == ShootMode.phantom
-          ? ResolutionPreset.ultraHigh
-          : ResolutionPreset.high;
-      final ctrl = CameraController(
-        _cameras[target],
-        preset,
-        enableAudio: false,
-        imageFormatGroup: ImageFormatGroup.bgra8888,
-      );
-      await ctrl.initialize();
-      double maxZoom = 1.0;
-      try { maxZoom = await ctrl.getMaxZoomLevel(); } catch (_) {}
+    }
+  }
+
+  Future<void> _start() async {
+    try {
+      final res = await _native.invokeMethod('start');
+      final map = Map<String, dynamic>.from(res as Map);
+      if (!mounted) return;
       setState(() {
-        _controller = ctrl;
-        _cameraIndex = target;
-        _maxZoom = maxZoom;
-        _zoom = 1.0;
-        _ready = true;
+        _textureId = map['textureId'] as int?;
+        _maxZoom = (map['maxZoom'] as num?)?.toDouble() ?? 2.0;
+        _ready = _textureId != null;
         _error = null;
       });
-    } on CameraException catch (e) {
-      setState(() => _error = '相机初始化失败：${e.description}\n请在设置中授权相机权限');
+      _pushRecipe();
+      _pushLut();
+    } on PlatformException catch (e) {
+      if (mounted) setState(() => _error = '相机启动失败：${e.message}');
     } catch (e) {
-      setState(() => _error = '相机初始化失败：$e');
-    }
-  }
-
-  void _switchCamera() {
-    if (_cameras.length < 2) return;
-    _initCamera(index: _cameraIndex == 0 ? 1 : 0);
-  }
-
-  Future<void> _setZoom(double z) async {
-    final v = z.clamp(1.0, _maxZoom);
-    try {
-      await _controller?.setZoomLevel(v);
-      setState(() => _zoom = v);
-    } catch (_) {}
-  }
-
-  void _onTapPreview(TapDownDetails details) {
-    final ctrl = _controller;
-    if (ctrl == null || !ctrl.value.isInitialized) return;
-    final p = details.localPosition;
-    final norm = Offset(
-      (p.dx / MediaQuery.of(context).size.width).clamp(0.0, 1.0),
-      (p.dy / MediaQuery.of(context).size.height).clamp(0.0, 1.0),
-    );
-    // 注意：预览尺寸为横置，坐标做旋转映射
-    ctrl.setFocusPoint(Offset(norm.dy, 1 - norm.dx));
-    ctrl.setExposurePoint(Offset(norm.dy, 1 - norm.dx));
-    _flashFocusRing(p);
-  }
-
-  Offset? _focusRing;
-  void _flashFocusRing(Offset p) {
-    setState(() => _focusRing = p);
-    Future.delayed(const Duration(milliseconds: 700), () {
-      if (mounted) setState(() => _focusRing = null);
-    });
-  }
-
-  List<double> get _previewMatrix {
-    final a = buildRecipeMatrix(_recipe);
-    if (_lut == null || _lutStrength <= 0) return a;
-    final b = _lut!.fitPreviewMatrix();
-    final s = _lutStrength.clamp(0.0, 1.0);
-    return List<double>.generate(20, (i) => a[i] * (1 - s) + b[i] * s);
-  }
-
-  String get _effectName => _lut != null ? _lut!.name : _recipe.name;
-
-  // ---------- 拍摄与显影 ----------
-  Future<Uint8List> _develop(Uint8List raw) async {
-    var out = await compute(_renderArgs, _RenderArgs(raw, _recipe));
-    if (_lut != null && _lutStrength > 0) {
-      out = await compute(_lutArgs, _LutArgs(out, _lut!, _lutStrength));
-    }
-    return out;
-  }
-
-  Future<void> _shoot() async {
-    final ctrl = _controller;
-    if (ctrl == null || !ctrl.value.isInitialized || _processing) return;
-    setState(() { _processing = true; _status = '显影中…'; });
-    try {
-      switch (_mode) {
-        case ShootMode.photo:
-        case ShootMode.phantom:
-          final file = await ctrl.takePicture();
-          final out = await _develop(await file.readAsBytes());
-          await Gal.putImageBytes(out, album: 'PhotonCamera');
-          _toast('已保存 · $_effectName');
-          break;
-        case ShootMode.burst:
-          for (int i = 0; i < 5; i++) {
-            setState(() => _status = '连拍 ${i + 1}/5');
-            final file = await ctrl.takePicture();
-            final out = await _develop(await file.readAsBytes());
-            await Gal.putImageBytes(out, album: 'PhotonCamera');
-          }
-          _toast('连拍 5 张已保存');
-          break;
-        case ShootMode.motion:
-          final file = await ctrl.takePicture();
-          final out = await _develop(await file.readAsBytes());
-          await Gal.putImageBytes(out, album: 'PhotonCamera');
-          setState(() => _status = '录制动态片段…');
-          await ctrl.startVideoRecording();
-          await Future<void>.delayed(const Duration(seconds: 3));
-          final video = await ctrl.stopVideoRecording();
-          await Gal.putVideo(video.path);
-          _toast('动态照片已保存（照片 + 3 秒视频）');
-          break;
-      }
-    } catch (e) {
-      _toast('拍摄失败：$e');
-    } finally {
-      if (mounted) setState(() { _processing = false; _status = ''; });
+      if (mounted) setState(() => _error = '相机启动失败：$e');
     }
   }
 
   void _toast(String msg) {
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(
-        content: Text(msg),
-        backgroundColor: Colors.black87,
-      ));
+    if (!mounted) return;
+    setState(() => _toastText = msg);
+    Future<void>.delayed(const Duration(seconds: 2), () {
+      if (mounted && _toastText == msg) setState(() => _toastText = '');
+    });
+  }
+
+  void _setRecipe(ColorRecipe r) {
+    setState(() => _recipe = r);
+    _pushRecipe();
+  }
+
+  void _pushRecipe() {
+    _native.invokeMethod('setRecipe', _recipe.toNativeParams());
+  }
+
+  void _pushLut() {
+    if (_lutName == '关闭') {
+      _native.invokeMethod('clearLut');
+    } else if (_lutName == _customLutName) {
+      _native.invokeMethod('setLut', {'name': '', 'strength': _lutStrength});
+    } else {
+      final nativeName = {
+        '电影青橙': 'cinematic',
+        '徕卡生动': 'leica',
+        '富士胶片': 'fuji',
+      }[_lutName] ?? '';
+      _native.invokeMethod('setLut', {'name': nativeName, 'strength': _lutStrength});
     }
   }
 
-  // ---------- UI ----------
+  Future<void> _capture() async {
+    if (_busy || !_ready) return;
+    setState(() => _busy = true);
+    final modeName = {
+      ShootMode.photo: 'photo',
+      ShootMode.burst: 'burst',
+      ShootMode.motion: 'motion',
+      ShootMode.phantom: 'phantom',
+    }[_mode]!;
+    try {
+      await _native.invokeMethod('capture', {'mode': modeName});
+      _toast({
+        ShootMode.photo: '已显影并保存到相册',
+        ShootMode.burst: '连拍 5 张已保存',
+        ShootMode.motion: '动态照片（照片 + 3 秒视频）已保存',
+        ShootMode.phantom: '高分辨率显影已保存',
+      }[_mode]!);
+    } catch (e) {
+      _toast('拍摄失败：$e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  void _onPreviewTap(TapDownDetails d) {
+    final size = MediaQuery.of(context).size;
+    final ux = (d.localPosition.dx / size.width).clamp(0.0, 1.0);
+    final uy = (d.localPosition.dy / size.height).clamp(0.0, 1.0);
+    // 预览旋转 90°，映射到传感器坐标
+    _native.invokeMethod('setFocusPoint', {'x': 1.0 - uy, 'y': ux});
+    _toast('已对焦 / 点测光');
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       backgroundColor: Colors.black,
       body: _error != null
-          ? Center(child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Text(_error!, textAlign: TextAlign.center,
-                  style: const TextStyle(color: Colors.white70)),
-            ))
-          : Stack(children: [
-              Positioned.fill(
-                child: GestureDetector(
-                  onTapDown: _onTapPreview,
-                  child: (_ready && _controller != null)
-                      ? ColorFiltered(
-                          colorFilter: ColorFilter.matrix(_previewMatrix),
-                          child: CameraPreview(_controller!),
-                        )
-                      : const Center(child: CircularProgressIndicator()),
-                ),
+          ? Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Text(_error!, textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.white70)),
               ),
-              if (_recipe.vignette > 0)
-                Positioned.fill(
-                  child: IgnorePointer(
-                    child: DecoratedBox(
-                      decoration: BoxDecoration(
-                        gradient: RadialGradient(
-                          colors: [Colors.transparent,
-                            Colors.black.withOpacity(_recipe.vignette * 0.75)],
-                          stops: const [0.55, 1.0],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              if (_showGrid) const _GridOverlay(),
-              if (_focusRing != null)
-                Positioned(
-                  left: _focusRing!.dx - 26,
-                  top: _focusRing!.dy - 26,
-                  child: IgnorePointer(
-                    child: Container(
-                      width: 52, height: 52,
-                      decoration: BoxDecoration(
-                        border: Border.all(color: Colors.amber, width: 1.5),
-                        borderRadius: BorderRadius.circular(8),
-                      ),
-                    ),
-                  ),
-                ),
+            )
+          : Stack(children: [
+              Positioned.fill(child: _preview()),
+              if (_showGrid) Positioned.fill(child: IgnorePointer(child: _grid())),
               _topBar(),
+              if (_toastText.isNotEmpty) _toastWidget(),
               Align(alignment: Alignment.bottomCenter, child: _bottomBar()),
-              if (_processing)
-                Positioned.fill(
-                  child: Container(
-                    color: Colors.black54,
-                    child: Center(child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        const CircularProgressIndicator(),
-                        const SizedBox(height: 12),
-                        Text(_status, style: const TextStyle(color: Colors.white70)),
-                      ],
-                    )),
-                  ),
-                ),
+              if (_showTuning) _tuningPanel(),
             ]),
     );
+  }
+
+  Widget _preview() {
+    final id = _textureId;
+    if (id == null) {
+      return const Center(child: CircularProgressIndicator());
+    }
+    return GestureDetector(
+      onTapDown: _onPreviewTap,
+      child: FittedBox(
+        fit: BoxFit.cover,
+        child: RotatedBox(
+          quarterTurns: 1,
+          child: SizedBox(
+            width: 1920,
+            height: 1080,
+            child: Texture(textureId: id),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _grid() {
+    return CustomPaint(painter: _GridPainter());
   }
 
   Widget _topBar() {
     return SafeArea(
       child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Column(children: [
-          Row(children: [
+        padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+        child: Column(mainAxisSize: MainAxisSize.min, children: [
+          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
             IconButton(
-              icon: const Icon(Icons.grid_on),
-              color: _showGrid ? Colors.amber : Colors.white,
+              icon: Icon(_showGrid ? Icons.grid_3x3 : Icons.grid_off, color: Colors.white),
               onPressed: () => setState(() => _showGrid = !_showGrid),
+              tooltip: '九宫格',
             ),
-            const Spacer(),
-            Text('PhotonCamera · $_effectName',
-                style: const TextStyle(fontSize: 13, color: Colors.white, shadows: [Shadow(blurRadius: 4)])),
-            const Spacer(),
+            const Text('PhotonCamera · Metal GPU',
+                style: TextStyle(color: Colors.white70, fontSize: 12, letterSpacing: 0.5)),
             IconButton(
-              icon: const Icon(Icons.cameraswitch),
-              onPressed: _switchCamera,
+              icon: const Icon(Icons.upload_file, color: Colors.white),
+              onPressed: () => _native.invokeMethod('pickLutFile'),
+              tooltip: '导入 .cube LUT',
             ),
           ]),
           const SizedBox(height: 6),
-          SegmentedButton<ShootMode>(
-            segments: const [
-              ButtonSegment(value: ShootMode.photo, label: Text('照片')),
-              ButtonSegment(value: ShootMode.burst, label: Text('连拍')),
-              ButtonSegment(value: ShootMode.motion, label: Text('动态')),
-              ButtonSegment(value: ShootMode.phantom, label: Text('幻影')),
-            ],
-            selected: {_mode},
-            onSelectionChanged: (s) => setState(() => _mode = s.first),
+          SizedBox(
+            height: 34,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              children: [
+                for (final name in [...kBuiltinLuts, if (_customLutName != null) _customLutName!])
+                  Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: ChoiceChip(
+                      label: Text(name, style: const TextStyle(fontSize: 12)),
+                      selected: _lutName == name,
+                      selectedColor: Colors.amber,
+                      backgroundColor: Colors.black54,
+                      labelStyle: TextStyle(
+                          color: _lutName == name ? Colors.black : Colors.white),
+                      onSelected: (_) {
+                        setState(() => _lutName = name);
+                        _pushLut();
+                      },
+                    ),
+                  ),
+              ],
+            ),
           ),
+          if (_lutName != '关闭')
+            Row(children: [
+              const Text('LUT', style: TextStyle(color: Colors.white70, fontSize: 11)),
+              Expanded(
+                child: Slider(
+                  value: _lutStrength,
+                  min: 0,
+                  max: 1,
+                  onChanged: (v) {
+                    setState(() => _lutStrength = v);
+                    _pushLut();
+                  },
+                ),
+              ),
+              Text('${(_lutStrength * 100).round()}%',
+                  style: const TextStyle(color: Colors.white70, fontSize: 11)),
+            ]),
         ]),
+      ),
+    );
+  }
+
+  Widget _toastWidget() {
+    return Positioned(
+      top: 150,
+      left: 0,
+      right: 0,
+      child: Center(
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          decoration: BoxDecoration(
+              color: Colors.black.withOpacity(0.75), borderRadius: BorderRadius.circular(18)),
+          child: Text(_toastText, style: const TextStyle(color: Colors.white, fontSize: 13)),
+        ),
       ),
     );
   }
 
   Widget _bottomBar() {
     return Container(
-      padding: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.only(bottom: 14),
       decoration: const BoxDecoration(
         gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter,
-            colors: [Colors.transparent, Colors.black54]),
+            colors: [Colors.transparent, Colors.black87]),
       ),
       child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-          for (final z in [1.0, 2.0, _maxZoom])
-            if (z <= _maxZoom + 0.01)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                child: ChoiceChip(
-                  label: Text('${z.toStringAsFixed(1)}x'),
-                  selected: (_zoom - z).abs() < 0.05,
-                  onSelected: (_) => _setZoom(z),
+        SegmentedButton<ShootMode>(
+          segments: const [
+            ButtonSegment(value: ShootMode.photo, label: Text('照片')),
+            ButtonSegment(value: ShootMode.burst, label: Text('连拍')),
+            ButtonSegment(value: ShootMode.motion, label: Text('动态')),
+            ButtonSegment(value: ShootMode.phantom, label: Text('幻影')),
+          ],
+          selected: {_mode},
+          onSelectionChanged: (s) => setState(() => _mode = s.first),
+        ),
+        const SizedBox(height: 8),
+        Text('${_recipe.name} · ${_recipe.desc}',
+            style: const TextStyle(color: Colors.white70, fontSize: 12)),
+        const SizedBox(height: 6),
+        SizedBox(
+          height: 40,
+          child: ListView.builder(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 10),
+            itemCount: kRecipes.length,
+            itemBuilder: (context, i) {
+              final r = kRecipes[i];
+              final sel = r.id == _recipe.id;
+              return GestureDetector(
+                onTap: () => _setRecipe(r),
+                child: Container(
+                  margin: const EdgeInsets.symmetric(horizontal: 4),
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  alignment: Alignment.center,
+                  decoration: BoxDecoration(
+                    color: sel ? Colors.amber : Colors.white24,
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  child: Text(r.name,
+                      style: TextStyle(
+                          color: sel ? Colors.black : Colors.white, fontSize: 12)),
                 ),
-              ),
-        ]),
+              );
+            },
+          ),
+        ),
         const SizedBox(height: 10),
         Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [
-          _roundButton(Icons.color_lens, 'LUT', _openLutSheet),
+          SizedBox(
+            width: 78,
+            child: Column(children: [
+              Text('${_zoom.toStringAsFixed(1)}x',
+                  style: const TextStyle(color: Colors.white, fontSize: 12)),
+              Slider(
+                value: _zoom,
+                min: 1.0,
+                max: _maxZoom,
+                onChanged: (v) {
+                  setState(() => _zoom = v);
+                  _native.invokeMethod('setZoom', {'level': v});
+                },
+              ),
+            ]),
+          ),
+          IconButton(
+            icon: const Icon(Icons.tune, color: Colors.white),
+            onPressed: () => setState(() => _showTuning = true),
+            tooltip: '13 项调色参数',
+          ),
           GestureDetector(
-            onTap: _shoot,
+            onTap: _capture,
             child: Container(
-              width: 74, height: 74,
+              width: 72,
+              height: 72,
               decoration: BoxDecoration(
                 shape: BoxShape.circle,
                 border: Border.all(color: Colors.white, width: 4),
@@ -369,175 +391,105 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
                 child: Container(
                   decoration: BoxDecoration(
                     shape: BoxShape.circle,
-                    color: _mode == ShootMode.burst ? Colors.amber : Colors.white,
+                    color: _busy ? Colors.amber : Colors.white,
                   ),
                 ),
               ),
             ),
           ),
-          _roundButton(Icons.tune, '调色', _openRecipeSheet),
+          IconButton(
+            icon: const Icon(Icons.cameraswitch, color: Colors.white),
+            onPressed: () async {
+              await _native.invokeMethod('switchCamera');
+            },
+            tooltip: '前后切换',
+          ),
+          const SizedBox(width: 50),
         ]),
       ]),
     );
   }
 
-  Widget _roundButton(IconData icon, String label, VoidCallback onTap) {
-    return GestureDetector(
-      onTap: onTap,
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Container(
-          width: 48, height: 48,
-          decoration: BoxDecoration(
-            color: Colors.white24,
-            shape: BoxShape.circle,
-            border: Border.all(color: Colors.white38),
-          ),
-          child: Icon(icon, color: Colors.white),
-        ),
-        const SizedBox(height: 4),
-        Text(label, style: const TextStyle(fontSize: 11, color: Colors.white70)),
-      ]),
-    );
-  }
-
-  void _openLutSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.black.withOpacity(0.92),
-      builder: (context) => StatefulBuilder(
-        builder: (context, setSheet) => Padding(
-          padding: const EdgeInsets.all(16),
-          child: Column(mainAxisSize: MainAxisSize.min, children: [
-            const Text('LUT / 色彩配方', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-            const SizedBox(height: 12),
-            SizedBox(
-              height: 180,
-              child: ListView(
-                children: [
-                  ListTile(
-                    title: const Text('原片（关闭 LUT）'),
-                    leading: Icon(Icons.radio_button_checked,
-                        color: _lut == null ? Colors.amber : Colors.white54),
-                    onTap: () { setState(() => _lut = null); Navigator.pop(context); },
-                  ),
-                  ..._builtinLuts.map((l) => ListTile(
-                    title: Text(l.name),
-                    leading: Icon(Icons.radio_button_checked,
-                        color: _lut?.name == l.name ? Colors.amber : Colors.white54),
-                    onTap: () { setState(() => _lut = l); Navigator.pop(context); },
-                  )),
-                  const Divider(),
-                  ...kRecipes.map((r) => ListTile(
-                    title: Text(r.name),
-                    subtitle: Text(r.desc, style: const TextStyle(fontSize: 11)),
-                    onTap: () {
-                      setState(() { _lut = null; _recipe = r; });
-                      Navigator.pop(context);
-                    },
-                  )),
-                ],
-              ),
+  Widget _tuningPanel() {
+    final items = <String, double>{
+      '曝光 EV': _recipe.exposure,
+      '对比度': _recipe.contrast,
+      '高光': _recipe.highlights,
+      '阴影': _recipe.shadows,
+      '饱和度': _recipe.saturation,
+      '色温': _recipe.temperature,
+      '色调': _recipe.tint,
+      '暗角': _recipe.vignette,
+      '颗粒': _recipe.grain,
+      '褪色': _recipe.fade,
+      '留银冲洗': _recipe.bleachBypass,
+      'HDF 柔光': _recipe.bloom,
+      '锐化': _recipe.sharpen,
+    };
+    return Container(
+      color: Colors.black.withOpacity(0.94),
+      child: SafeArea(
+        child: Column(children: [
+          Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
+            const Padding(
+              padding: EdgeInsets.all(14),
+              child: Text('Color Recipes · 实时 GPU 显影',
+                  style: TextStyle(color: Colors.white, fontSize: 15)),
             ),
-            if (_lut != null) ...[
-              Text('LUT 强度 ${(_lutStrength * 100).round()}%'),
-              Slider(
-                value: _lutStrength,
-                min: 0, max: 1,
-                onChanged: (v) => setSheet(() => setState(() => _lutStrength = v)),
-              ),
-            ],
+            TextButton(
+              onPressed: () => _setRecipe(kRecipes[0]),
+              child: const Text('重置'),
+            ),
+            IconButton(
+              icon: const Icon(Icons.close, color: Colors.white),
+              onPressed: () => setState(() => _showTuning = false),
+            ),
           ]),
-        ),
-      ),
-    );
-  }
-
-  void _openRecipeSheet() {
-    showModalBottomSheet(
-      context: context,
-      backgroundColor: Colors.black.withOpacity(0.94),
-      isScrollControlled: true,
-      builder: (context) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.62,
-        maxChildSize: 0.85,
-        builder: (context, scroll) => Column(children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(16, 12, 16, 4),
-            child: Row(children: [
-              const Text('色彩配方 · Color Recipes',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold)),
-              const Spacer(),
-              TextButton(
-                onPressed: () => setState(() => _recipe = kRecipes[0]),
-                child: const Text('重置'),
-              ),
-            ]),
-          ),
           Expanded(
             child: ListView(
-              controller: scroll,
-              children: [
-                _slider('曝光 EV', _recipe.exposure, -3, 3,
-                    (v) => setState(() => _recipe = _recipe.copyWith(exposure: v))),
-                _slider('对比度', _recipe.contrast, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(contrast: v))),
-                _slider('高光', _recipe.highlights, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(highlights: v))),
-                _slider('阴影', _recipe.shadows, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(shadows: v))),
-                _slider('饱和度', _recipe.saturation, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(saturation: v))),
-                _slider('色温', _recipe.temperature, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(temperature: v))),
-                _slider('色调', _recipe.tint, -1, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(tint: v))),
-                const Divider(),
-                _slider('暗角', _recipe.vignette, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(vignette: v))),
-                _slider('颗粒', _recipe.grain, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(grain: v))),
-                _slider('褪色', _recipe.fade, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(fade: v))),
-                _slider('留银冲洗', _recipe.bleachBypass, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(bleachBypass: v))),
-                _slider('HDF 柔光', _recipe.bloom, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(bloom: v))),
-                _slider('锐化', _recipe.sharpen, 0, 1,
-                    (v) => setState(() => _recipe = _recipe.copyWith(sharpen: v))),
-                const SizedBox(height: 12),
-                const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 16),
-                  child: Text('参考开源项目 bjzhou/PhotonCamera（Apache-2.0）',
-                      style: TextStyle(fontSize: 11, color: Colors.white38)),
-                ),
-              ],
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: items.entries.map((e) {
+                final key = e.key;
+                final min = key == '曝光 EV' ? -3.0 : (key == '暗角' ||
+                    key == '颗粒' || key == '褪色' || key == '留银冲洗' ||
+                    key == 'HDF 柔光' || key == '锐化' ? 0.0 : -1.0);
+                final max = key == '曝光 EV' ? 3.0 : 1.0;
+                return Row(children: [
+                  SizedBox(width: 82, child: Text(key,
+                      style: const TextStyle(color: Colors.white70, fontSize: 12))),
+                  Expanded(
+                    child: Slider(
+                      value: e.value.clamp(min, max),
+                      min: min,
+                      max: max,
+                      onChanged: (v) {
+                        _setRecipe(_recipe.copyWith(
+                          exposure: key == '曝光 EV' ? v : _recipe.exposure,
+                          contrast: key == '对比度' ? v : _recipe.contrast,
+                          highlights: key == '高光' ? v : _recipe.highlights,
+                          shadows: key == '阴影' ? v : _recipe.shadows,
+                          saturation: key == '饱和度' ? v : _recipe.saturation,
+                          temperature: key == '色温' ? v : _recipe.temperature,
+                          tint: key == '色调' ? v : _recipe.tint,
+                          vignette: key == '暗角' ? v : _recipe.vignette,
+                          grain: key == '颗粒' ? v : _recipe.grain,
+                          fade: key == '褪色' ? v : _recipe.fade,
+                          bleachBypass: key == '留银冲洗' ? v : _recipe.bleachBypass,
+                          bloom: key == 'HDF 柔光' ? v : _recipe.bloom,
+                          sharpen: key == '锐化' ? v : _recipe.sharpen,
+                        ));
+                      },
+                    ),
+                  ),
+                  SizedBox(width: 40, child: Text(e.value.toStringAsFixed(2),
+                      textAlign: TextAlign.right,
+                      style: const TextStyle(color: Colors.white60, fontSize: 11))),
+                ]);
+              }).toList(),
             ),
           ),
         ]),
       ),
-    );
-  }
-
-  Widget _slider(String label, double value, double min, double max, ValueChanged<double> onChanged) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
-      child: Row(children: [
-        SizedBox(width: 74, child: Text(label, style: const TextStyle(fontSize: 12))),
-        Expanded(child: Slider(value: value, min: min, max: max, onChanged: onChanged)),
-        SizedBox(width: 46, child: Text(value.toStringAsFixed(2),
-            textAlign: TextAlign.right, style: const TextStyle(fontSize: 11, color: Colors.white70))),
-      ]),
-    );
-  }
-}
-
-class _GridOverlay extends StatelessWidget {
-  const _GridOverlay();
-  @override
-  Widget build(BuildContext context) {
-    return IgnorePointer(
-      child: CustomPaint(painter: _GridPainter()),
     );
   }
 }
@@ -545,33 +497,15 @@ class _GridOverlay extends StatelessWidget {
 class _GridPainter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
-    final p = Paint()..color = Colors.white54..strokeWidth = 0.7;
+    final paint = Paint()..color = Colors.white.withOpacity(0.35)..strokeWidth = 0.8;
     for (int i = 1; i < 3; i++) {
       canvas.drawLine(Offset(size.width * i / 3, 0),
-          Offset(size.width * i / 3, size.height), p);
+          Offset(size.width * i / 3, size.height), paint);
       canvas.drawLine(Offset(0, size.height * i / 3),
-          Offset(size.width, size.height * i / 3), p);
+          Offset(size.width, size.height * i / 3), paint);
     }
   }
+
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => false;
 }
-
-// ---------- Isolate 显影 ----------
-class _RenderArgs {
-  final Uint8List bytes;
-  final ColorRecipe recipe;
-  const _RenderArgs(this.bytes, this.recipe);
-}
-
-Uint8List _renderArgs(_RenderArgs args) => renderPhoto(args.bytes, args.recipe);
-
-class _LutArgs {
-  final Uint8List bytes;
-  final Lut3D lut;
-  final double strength;
-  const _LutArgs(this.bytes, this.lut, this.strength);
-}
-
-Uint8List _lutArgs(_LutArgs args) =>
-    applyLut(args.bytes, args.lut, args.strength);
