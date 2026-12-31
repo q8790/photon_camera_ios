@@ -67,7 +67,7 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && !_ready) _start();
+    if (state == AppLifecycleState.resumed) _start();
     if (state == AppLifecycleState.inactive) {
       _native.invokeMethod('stop');
     }
