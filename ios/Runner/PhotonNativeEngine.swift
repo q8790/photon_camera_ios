@@ -259,7 +259,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         guard let d = currentDevice else { return }
         do {
             try d.lockForConfiguration()
-            d.videoZoomFactor = max(1.0, min(level, d.maxAvailableVideoZoomFactor))
+            d.videoZoomFactor = CGFloat(max(1.0, min(level, Float(d.maxAvailableVideoZoomFactor))))
             d.unlockForConfiguration()
         } catch {}
     }
@@ -448,7 +448,9 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         }
         let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false)
         desc.usage = .shaderRead
-        return metalDevice.makeTexture(descriptor: desc, bytes: bytes, bytesPerRow: w * 4)
+        return bytes.withUnsafeBytes { raw in
+            metalDevice.makeTexture(descriptor: desc, bytes: raw.baseAddress!, bytesPerRow: w * 4)
+        }
     }
 
     private func pickLutFile(result: @escaping FlutterResult) {
@@ -508,8 +510,9 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
         let st = CVMetalTextureCacheCreateTextureFromImage(nil, cache, src, nil, .bgra8Unorm, w, h, 0, &srcTexRef)
         let dt = CVMetalTextureCacheCreateTextureFromImage(nil, cache, out, nil, .bgra8Unorm, w, h, 0, &dstTexRef)
         guard st == kCVReturnSuccess, dt == kCVReturnSuccess,
-              let srcTex = CVMetalTextureGetTexture(srcTexRef),
-              let dstTex = CVMetalTextureGetTexture(dstTexRef) else { return nil }
+              let srcRef = srcTexRef, let dstRef = dstTexRef,
+              let srcTex = CVMetalTextureGetTexture(srcRef),
+              let dstTex = CVMetalTextureGetTexture(dstRef) else { return nil }
 
         uniforms.time = Float(CFAbsoluteTimeGetCurrent())
         uniforms.width = Float(w)
@@ -578,7 +581,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
         ]
         var pb: CVPixelBuffer?
-        guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb),
+        guard CVPixelBufferCreate(nil, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess,
               let src = pb else { return }
         ciContext.render(ci, to: src)
         guard let rendered = renderPixelBuffer(src) else { return }
