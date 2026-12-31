@@ -37,7 +37,7 @@ final class PhotonNativeEngine: NSObject, FlutterTexture,
 
     private let channel: FlutterMethodChannel
     private let textures: FlutterTextureRegistry
-    private let textureId: Int64
+    private var textureId: Int64 = -1
 
     private let metalDevice: MTLDevice
     private let commandQueue: MTLCommandQueue
