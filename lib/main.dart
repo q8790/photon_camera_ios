@@ -345,8 +345,9 @@ class _CameraPageState extends State<CameraPage> with WidgetsBindingObserver {
     final double fx;
     final double fy;
     if (_isFront) {
-      fx = 1.0 - v;
-      fy = 1.0 - u;
+      // 前摄画面在着色器内做了水平镜像：显示坐标 u 先还原为未镜像的 u' = 1 - u
+      fx = v;
+      fy = u;
     } else {
       fx = v;
       fy = 1.0 - u;
